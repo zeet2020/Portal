@@ -19,10 +19,13 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-24.04
-            bundles: deb,rpm,appimage
-          - os: windows-latest
+          - name: Linux (deb, rpm)
+            os: ubuntu-24.04
+            bundles: deb,rpm
+          - name: Windows (installer)
+            os: windows-latest
             bundles: nsis
+    name: ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -70,7 +73,6 @@ jobs:
           path: |
             target/release/bundle/deb/*.deb
             target/release/bundle/rpm/*.rpm
-            target/release/bundle/appimage/*.AppImage
             target/release/bundle/nsis/*.exe
           if-no-files-found: error
 
