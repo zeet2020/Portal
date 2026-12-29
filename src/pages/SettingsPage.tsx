@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+    Alert,
     Box,
     Button,
     Dialog,
@@ -36,29 +37,38 @@ function ToggleRow({
     onChange,
     label,
     hint,
+    warning,
 }: {
     checked: boolean;
     disabled?: boolean;
     onChange: (v: boolean) => void;
     label: string;
     hint: string;
+    warning?: string | false | null;
 }) {
     return (
-        <FormControlLabel
-            sx={{ display: "flex", ml: 0, mt: 1 }}
-            control={
-                <Switch checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
-            }
-            labelPlacement="end"
-            label={
-                <Box sx={{ ml: 1 }}>
-                    <Typography variant="body2">{label}</Typography>
-                    <Typography variant="caption" color="text.secondary">
-                        {hint}
-                    </Typography>
-                </Box>
-            }
-        />
+        <>
+            <FormControlLabel
+                sx={{ display: "flex", ml: 0, mt: 1 }}
+                control={
+                    <Switch checked={checked} disabled={disabled} onChange={(e) => onChange(e.target.checked)} />
+                }
+                labelPlacement="end"
+                label={
+                    <Box sx={{ ml: 1 }}>
+                        <Typography variant="body2">{label}</Typography>
+                        <Typography variant="caption" color="text.secondary">
+                            {hint}
+                        </Typography>
+                    </Box>
+                }
+            />
+            {warning && (
+                <Alert severity="warning" variant="outlined" sx={{ mt: 1, ml: 7 }}>
+                    {warning}
+                </Alert>
+            )}
+        </>
     );
 }
 
@@ -146,6 +156,12 @@ export function SettingsPage({ section, settings, settingsError, onChange, onToa
             onToast(`Could not change ${what}: ${err}`);
         }
     }
+
+    /** Shown at both switches, as either one can cause it. */
+    const noTakeOver =
+        settings.lockScreen &&
+        !settings.startOnBoot &&
+        "“Start Portal on login” is off: once someone has signed in here, other machines can't connect until Portal is opened.";
 
     async function setLockScreen(on: boolean) {
         await Backend.SetLockScreen(on);
@@ -251,7 +267,11 @@ export function SettingsPage({ section, settings, settingsError, onChange, onToa
                         hint={
                             settings.pinEnabled
                                 ? "Machines connecting here, to control it or send it files, are asked for this PIN. They don't need it set themselves."
-                                : "Off — anything on this network can control this machine."
+                                : "Off — machines connecting here aren't asked for anything."
+                        }
+                        warning={
+                            !settings.pinEnabled &&
+                            "Anything that can reach this machine can control it and send it files."
                         }
                     />
 
@@ -273,12 +293,6 @@ export function SettingsPage({ section, settings, settingsError, onChange, onToa
                         />
                     )}
 
-                    {!settings.pinEnabled && (
-                        <Typography variant="caption" color="warning.main" sx={{ display: "block", mt: 1 }}>
-                            Anything that can reach this machine can control it and send it files.
-                        </Typography>
-                    )}
-
                     {settings.lockScreen !== null && (
                         <ToggleRow
                             checked={settings.lockScreen}
@@ -295,16 +309,14 @@ export function SettingsPage({ section, settings, settingsError, onChange, onToa
                                 !settings.pinEnabled
                                     ? "Needs a PIN. Set one above first."
                                     : settings.lockScreen
-                                      ? (WINDOWS
-                                            ? "Machines with the PIN can control this one from startup, unlock it, and answer when Windows asks permission to make changes."
-                                            : "Machines with the PIN can control this one from startup, and sign in on it.") +
-                                        (settings.startOnBoot
-                                            ? ""
-                                            : " Turn on starting at login too, or they lose it after sign-in.")
+                                      ? WINDOWS
+                                          ? "Machines with the PIN can control this one from startup, unlock it, and answer when Windows asks permission to make changes."
+                                          : "Machines with the PIN can control this one from startup, and sign in on it."
                                       : WINDOWS
                                         ? "Off — those screens only take input from this computer's own keyboard and mouse. Turning this on installs a Windows service, and starts Portal on login."
                                         : "Off — after a restart, this machine is out of reach until someone signs in. Turning this on adds a system service, and starts Portal on login."
                             }
+                            warning={noTakeOver}
                         />
                     )}
 
@@ -337,6 +349,7 @@ export function SettingsPage({ section, settings, settingsError, onChange, onToa
                             ? `Unavailable: ${settingsError}`
                             : "Starts minimised to the tray when you sign in."
                     }
+                    warning={noTakeOver}
                 />
 
                 <ToggleRow
