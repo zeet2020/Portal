@@ -71,7 +71,7 @@ mod tests {
     use super::*;
 
     #[test]
-    #[ignore = "asks GitHub, and needs the repository to be public"]
+    #[ignore = "asks GitHub, and needs a published release"]
     fn the_latest_release_can_be_read() {
         let release = latest().unwrap();
         assert!(parse(&release.tag_name).is_some(), "{}", release.tag_name);
