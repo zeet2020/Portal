@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use hmac::{Hmac, Mac};
+use pake_cpace::{CPace, SharedKeys, Step1Out};
 use sha2::{Digest, Sha256};
 use tokio_rustls::rustls::{
     self, DigitallySignedStruct, SignatureScheme,
@@ -30,34 +30,50 @@ pub type Binding = [u8; 32];
 pub(crate) const BINDING_LABEL: &[u8] = b"EXPORTER-portal-auth";
 
 // ---- PIN proofs ----
+//
+// CPace, a password-authenticated key exchange: each side sends one message,
+// and both end up with the same keys only if they used the same PIN. Neither
+// message says anything about the PIN, so an impostor learns nothing to work
+// on at home. It gets to try one PIN each time someone connects to it.
 
-fn mac(pin: &str, parts: &[&[u8]]) -> Hmac<Sha256> {
-    let mut mac = Hmac::<Sha256>::new_from_slice(pin.as_bytes()).expect("HMAC takes any key length");
-    parts.iter().for_each(|p| mac.update(p));
-    mac
+/// Shown to the other side, the caller's first. Good for one connection only,
+/// so how long comparing them takes gives nothing away.
+pub struct Proofs {
+    pub caller: String,
+    pub answerer: String,
 }
 
-fn matches(mac: Hmac<Sha256>, got: &str) -> bool {
-    hex::decode(got).is_ok_and(|got| mac.verify_slice(&got).is_ok()) // constant time
+impl From<SharedKeys> for Proofs {
+    fn from(keys: SharedKeys) -> Self {
+        Proofs { caller: hex::encode(keys.k1), answerer: hex::encode(keys.k2) }
+    }
 }
 
-/// The connecting side's proof that it knows the PIN, without sending it.
-pub fn auth_proof(pin: &str, binding: &Binding) -> String {
-    hex::encode(mac(pin, &[binding]).finalize().into_bytes())
+/// The caller's side of an exchange, waiting for the answer.
+pub struct Opening(Step1Out);
+
+/// Starts proving `pin`. Returns what to send as well.
+pub fn open(pin: &str, binding: &Binding) -> Result<(Opening, String), Error> {
+    let step = CPace::step1(pin, "caller", "answerer", Some(binding))
+        .map_err(|e| Error::Other(format!("could not prove the PIN: {e}")))?;
+    let packet = hex::encode(step.packet());
+    Ok((Opening(step), packet))
 }
 
-pub fn verify_auth_proof(pin: &str, binding: &Binding, got: &str) -> bool {
-    matches(mac(pin, &[binding]), got)
+/// Answers an opening. Returns what to send as well. `None` if that wasn't
+/// one; up to the first 0.2.1, Portal sent something else.
+pub fn answer(pin: &str, binding: &Binding, opening: &str) -> Option<(Proofs, String)> {
+    let opening = hex::decode(opening).ok()?.try_into().ok()?;
+    let step = CPace::step2(&opening, pin, "caller", "answerer", Some(binding)).ok()?;
+    Some((step.shared_keys().into(), hex::encode(step.packet())))
 }
 
-/// The answering side's proof. A different message, so an impostor can't
-/// just echo back the proof it was sent.
-pub fn responder_proof(pin: &str, binding: &Binding) -> String {
-    hex::encode(mac(pin, &[b"responder:", binding]).finalize().into_bytes())
-}
-
-pub fn verify_responder_proof(pin: &str, binding: &Binding, got: &str) -> bool {
-    matches(mac(pin, &[b"responder:", binding]), got)
+impl Opening {
+    /// Uses the opening up: answering it twice would be trying two PINs.
+    pub fn finish(self, answer: &str) -> Option<Proofs> {
+        let answer = hex::decode(answer).ok()?.try_into().ok()?;
+        Some(self.0.step3(&answer).ok()?.into())
+    }
 }
 
 // ---- This install's certificate ----
@@ -304,12 +320,24 @@ mod tests {
     #[test]
     fn proofs_depend_on_pin_session_and_side() {
         let (a, b) = ([1u8; 32], [2u8; 32]);
-        assert!(verify_auth_proof("1234", &a, &auth_proof("1234", &a)));
-        assert!(!verify_auth_proof("1235", &a, &auth_proof("1234", &a)));
-        assert!(!verify_auth_proof("1234", &b, &auth_proof("1234", &a)));
-        assert!(!verify_auth_proof("1234", &a, ""));
-        assert!(verify_responder_proof("1234", &a, &responder_proof("1234", &a)));
-        assert!(!verify_responder_proof("1234", &a, &auth_proof("1234", &a)), "echoed proof accepted");
+        let run = |pin: &str, binding: &Binding| {
+            let (opening, sent) = open("1234", &a).unwrap();
+            let (theirs, reply) = answer(pin, binding, &sent).unwrap();
+            (opening.finish(&reply).unwrap(), theirs)
+        };
+        let (ours, theirs) = run("1234", &a);
+        assert_eq!((&ours.caller, &ours.answerer), (&theirs.caller, &theirs.answerer));
+        assert_ne!(ours.caller, ours.answerer, "an echoed proof would do");
+        assert_ne!(ours.caller, run("1234", &a).0.caller, "a proof works twice");
+        for (pin, binding) in [("1235", &a), ("", &a), ("1234", &b)] {
+            let (ours, theirs) = run(pin, binding);
+            assert!(ours.caller != theirs.caller && ours.answerer != theirs.answerer, "{pin:?} passed");
+        }
+        // What older versions send, junk, and a point that would fix the keys.
+        for junk in [&"ab".repeat(32), "", "zz", &"00".repeat(48)] {
+            assert!(answer("1234", &a, junk).is_none(), "{junk}");
+        }
+        assert!(open("1234", &a).unwrap().0.finish(&"00".repeat(32)).is_none());
     }
 
     #[test]

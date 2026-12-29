@@ -180,10 +180,8 @@ async fn the_pin_decides_who_gets_in() {
         let (master, child) = (machine("master"), machine("child"));
         child.session.set_pin("1234");
         for wrong in ["", "4321"] {
-            let start = Instant::now();
             let refused = master.jump(carrier, child.listener.port, wrong).await;
             assert!(matches!(refused, Err(Error::WrongPin)), "{carrier} {wrong:?}: {refused:?}");
-            assert!(start.elapsed() >= WRONG_PIN_DELAY, "guessing is free");
         }
         both_idle(&master, &child, 3).await;
         assert!(child.fake.states.lock().unwrap().is_empty(), "a refused caller was announced");
@@ -203,23 +201,102 @@ async fn the_pin_decides_who_gets_in() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn parallel_guesses_queue_up() {
+async fn guessing_side_by_side_gains_nothing() {
+    let (master, child) = (machine("master"), machine("child"));
+    let port = child.listener.port;
+    child.session.set_pin("1234");
+    let send = move |pin: &'static str| async move {
+        let offer = Offer { name: "f", size: 1, folder: None };
+        transport::send(Carrier::WebSocket, "127.0.0.1", port, None, pin, offer, &b"x"[..]).await
+    };
+    for _ in 0..10 {
+        assert!(matches!(send("").await, Err(Error::WrongPin)), "not knowing it needs one is no guess");
+    }
+    let guesses: Vec<_> = (0..30).map(|_| tokio::spawn(send("0000"))).collect();
+    let mut looked_at = 0;
+    for guess in guesses {
+        match guess.await.unwrap() {
+            Err(Error::WrongPin) => looked_at += 1,
+            Err(Error::TooManyGuesses(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+    assert_eq!(looked_at, FREE_GUESSES);
+    // Nor does it say that this one is right, either way it is asked.
+    assert!(matches!(send("1234").await, Err(Error::TooManyGuesses(_))));
+    let refused = master.jump(Carrier::WebSocket, port, "1234").await;
+    assert!(matches!(&refused, Err(Error::TooManyGuesses(why)) if why.contains("seconds")), "{refused:?}");
+    assert!(child.fake.files.lock().unwrap().is_empty());
+
+    child.session.set_pin("5678"); // whoever sits there can start over
+    master.jump(Carrier::WebSocket, port, "5678").await.unwrap();
+}
+
+#[test]
+fn waits_grow_for_strangers_but_not_for_machines_that_knew_the_pin() {
+    let mut now = Instant::now();
+    let mut guesses = Guesses::default();
+    let ip = |last: u8| IpAddr::from([192, 168, 1, last]);
+    guesses.judge(ip(1), true, now).unwrap();
+
+    let mut waits = Vec::new();
+    for n in 0..40u8 {
+        // A new address every time.
+        assert_eq!(guesses.judge(ip(100 + n), false, now).unwrap_err(), WRONG_PIN);
+        let start = now;
+        while guesses.0[&None].1 > now {
+            let refused = guesses.judge(ip(200), true, now).unwrap_err();
+            assert!(refused.starts_with(TOO_MANY), "{refused}");
+            now += Duration::from_secs(5);
+        }
+        waits.push((now - start).as_secs());
+    }
+    assert_eq!(waits[..10], [0, 0, 5, 10, 20, 40, 80, 160, 300, 300]);
+    assert_eq!(waits[39], 300);
+
+    guesses.judge(ip(150), false, now).unwrap_err();
+    guesses.judge(ip(1), true, now).expect("a stranger locked out a machine in use");
+    for _ in 0..FREE_GUESSES {
+        assert_eq!(guesses.judge(ip(1), false, now).unwrap_err(), WRONG_PIN);
+    }
+    assert!(guesses.judge(ip(1), true, now).unwrap_err().ends_with("Try again in 6 seconds."));
+    assert_eq!(guesses.0.len(), 2, "strangers take up memory");
+}
+
+/// 0.2.1 as first released, and older, proved the PIN another way. Neither
+/// side may take that for a wrong PIN, and ask for it over and over.
+#[tokio::test(flavor = "multi_thread")]
+async fn versions_that_prove_the_pin_the_old_way_are_told_to_update() {
     let child = machine("child");
     child.session.set_pin("1234");
-    let start = Instant::now();
-    let guesses: Vec<_> = (0..3)
-        .map(|_| {
-            let port = child.listener.port;
-            tokio::spawn(async move {
-                let offer = Offer { name: "f", size: 1, folder: None };
-                transport::send(Carrier::WebSocket, "127.0.0.1", port, None, "0000", offer, &b"x"[..]).await
-            })
-        })
-        .collect();
-    for guess in guesses {
-        assert!(matches!(guess.await.unwrap(), Err(Error::WrongPin)));
-    }
-    assert!(start.elapsed() >= 3 * WRONG_PIN_DELAY, "guesses ran side by side: {:?}", start.elapsed());
+    let (conn, mut reader) =
+        Conn::dial(Carrier::WebSocket, "127.0.0.1", child.listener.port, None).await.unwrap();
+    let hello = Control::Hello { version: 3, master_name: "old".into(), auth: "ab".repeat(32) };
+    conn.send_control(&hello).await.unwrap();
+    let answer = next_control(&mut reader).await.unwrap();
+    assert_eq!(answer, Some(Control::Error { reason: VERSION_MISMATCH.into() }));
+
+    let dir = tempfile::tempdir().unwrap();
+    let old = transport::listen(&Identity::load_or_create(dir.path(), "old").unwrap(), |incoming| async {
+        match incoming {
+            Incoming::Session(conn, mut reader) => {
+                next_control(&mut reader).await.unwrap();
+                conn.send_control(&Control::Error { reason: WRONG_PIN.into() }).await.unwrap();
+                conn.close().await;
+            }
+            Incoming::Transfer(transfer) => transfer.finish(Err(WRONG_PIN)).await,
+        }
+    })
+    .unwrap();
+    let master = machine("master");
+    let refused = master.jump(Carrier::WebSocket, old.port, "1234").await;
+    assert!(matches!(&refused, Err(Error::Refused(why)) if why == VERSION_MISMATCH), "{refused:?}");
+    let offer = Offer { name: "f", size: 1, folder: None };
+    let refused =
+        transport::send(Carrier::WebSocket, "127.0.0.1", old.port, None, "1234", offer, &b"x"[..]).await;
+    assert!(matches!(&refused, Err(Error::Refused(why)) if why.contains("too old")), "{refused:?}");
+    // It does need one, so without any it's still worth asking for.
+    assert!(matches!(master.jump(Carrier::WebSocket, old.port, "").await, Err(Error::WrongPin)));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -473,7 +550,7 @@ async fn sessions_leave_nothing_running() {
     for round in 0..rounds {
         for carrier in BOTH {
             if round % 100 == 0 {
-                child.session.set_pin("1234"); // takes a second to refuse
+                child.session.set_pin("1234");
                 assert!(master.jump(carrier, child.listener.port, "").await.is_err());
                 child.session.set_pin("");
                 both_idle(&master, &child, 5).await;

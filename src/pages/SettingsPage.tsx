@@ -98,8 +98,8 @@ function PinDialog({
                 <DialogTitle>{changing ? "Change the PIN" : "Set a PIN"}</DialogTitle>
                 <DialogContent>
                     <DialogContentText variant="body2" sx={{ mb: 2 }}>
-                        Other machines need it to connect to this one. Short ones can be guessed: 12 or
-                        more random letters and digits are best.
+                        Other machines need it to connect to this one. Use at least 6 letters or
+                        digits, and not something others would think of.
                     </DialogContentText>
                     <TextField
                         {...field}

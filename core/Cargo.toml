@@ -12,11 +12,11 @@ harness = false
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 hex = "0.4"
-hmac = "0.12"
 httparse = "1"
 if-addrs = "0.15"
 log.workspace = true
 mdns-sd = "0.23"
+pake-cpace = "0.1.8"
 quinn = { version = "0.11", default-features = false, features = ["log", "runtime-tokio", "rustls-aws-lc-rs"] }
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 serde.workspace = true

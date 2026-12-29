@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 
 /// Checked in the handshake; two machines connect only when it matches. Bump
 /// it whenever the handshake or the input frame layout changes. Version 3 is
-/// what the Go releases of Portal speak, and this stays compatible with them.
+/// what the Go releases of Portal speak, and this stays compatible with them,
+/// except when a PIN is set: that is proved in a new way.
 pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Text past this is a file, not something anyone is about to paste. The cap
@@ -24,14 +25,24 @@ pub const VIRTUAL_DEVICE_PREFIX: &str = "portal-virtual";
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Control {
-    /// First message on a connection, from the master. `auth` is its PIN
-    /// proof, empty when it has none (see `secure::auth_proof`).
+    /// First message on a connection, from the master. `auth` starts
+    /// proving the PIN (see `secure::open`), and is empty when it has none.
     Hello {
         #[serde(default)]
         version: u32,
         #[serde(default)]
         master_name: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
+        auth: String,
+    },
+    /// The child's answer to `Hello::auth`, if it has a PIN.
+    PinAnswer {
+        #[serde(default)]
+        auth: String,
+    },
+    /// The master's proof that it knows the PIN.
+    PinProof {
+        #[serde(default)]
         auth: String,
     },
     /// The child's reply. Its own `auth` proves the PIN back: without it,

@@ -1,8 +1,9 @@
 //! Sending one file or folder, on a connection of its own.
 //!
 //! A `POST` that waits for `100 Continue` before any of the file moves,
-//! so a refusal costs nothing. When the receiver has a PIN it proves it in a
-//! `103 Early Hints` response first, and the sender sends nothing without it.
+//! so a refusal costs nothing. When the receiver has a PIN, both prove it
+//! first: the receiver in `103 Early Hints` responses, the sender in a line of
+//! its own between them. The sender sends nothing more without that.
 
 use std::future::Future;
 use std::io;
@@ -30,7 +31,8 @@ const CLOSE_GRACE: Duration = Duration::from_secs(2);
 /// goodbye, and would otherwise tie up this machine's receiving for good.
 const STALL_TIMEOUT: Duration = Duration::from_secs(60);
 
-pub(crate) const WRONG_PIN: &str = "wrong or missing PIN";
+/// How long the sender may take to prove the PIN, which it does by itself.
+const PROOF_TIMEOUT: Duration = Duration::from_secs(5);
 
 // ---- Receiving ----
 
@@ -62,9 +64,20 @@ impl Transfer {
         }
     }
 
+    /// Answers the sender's `auth`, and returns its proof of the PIN.
+    pub(crate) async fn ask_proof(&mut self, answer: &str) -> io::Result<String> {
+        self.hint("X-Portal-Auth", answer).await?;
+        let proof = timeout(PROOF_TIMEOUT, read_head(&mut self.io)).await??;
+        Ok(String::from_utf8_lossy(&proof).trim().into())
+    }
+
     /// Shows the sender this machine knows the PIN.
     pub(crate) async fn prove(&mut self, proof: &str) -> io::Result<()> {
-        let hint = format!("HTTP/1.1 103 Early Hints\r\nX-Portal-Proof: {proof}\r\n\r\n");
+        self.hint("X-Portal-Proof", proof).await
+    }
+
+    async fn hint(&mut self, header: &str, value: &str) -> io::Result<()> {
+        let hint = format!("HTTP/1.1 103 Early Hints\r\n{header}: {value}\r\n\r\n");
         self.io.write_all(hint.as_bytes()).await?;
         self.io.flush().await
     }
@@ -164,9 +177,12 @@ pub async fn send(
     let (mut reader, mut writer) = tokio::io::split(link.io);
     let mut reader = tokio::io::BufReader::new(&mut reader);
 
-    let auth = match pin {
-        "" => String::new(),
-        pin => format!("X-Portal-Auth: {}\r\n", secure::auth_proof(pin, &link.binding)),
+    let (mut opening, auth) = match pin {
+        "" => (None, String::new()),
+        pin => {
+            let (opening, auth) = secure::open(pin, &link.binding)?;
+            (Some(opening), format!("X-Portal-Auth: {auth}\r\n"))
+        }
     };
     // A file name may contain a newline; a header must not.
     let name: String = name.chars().map(|c| if c.is_control() { '_' } else { c }).collect();
@@ -182,21 +198,36 @@ pub async fn send(
     writer.flush().await?;
 
     let mut proven = pin.is_empty();
+    let mut expected = None;
     loop {
         let head = timeout(ANSWER_TIMEOUT, read_head(&mut reader)).await.map_err(|_| Error::Timeout)??;
         let head = Head::response(&head)?;
         match head.status {
             100 => break,
-            103 => {
-                proven |= secure::verify_responder_proof(pin, &link.binding, head.header("x-portal-proof"))
-            }
+            103 => match opening.take() {
+                Some(opening) => {
+                    let proofs = opening.finish(head.header("x-portal-auth")).ok_or(Error::Unproven)?;
+                    writer.write_all(format!("{}\r\n\r\n", proofs.caller).as_bytes()).await?;
+                    writer.flush().await?;
+                    expected = Some(proofs.answerer);
+                }
+                None => proven |= expected.as_deref() == Some(head.header("x-portal-proof")),
+            },
             404 if folder.is_some() => {
                 return Err(Error::Refused(
                     "that machine's Portal is too old to receive folders — send the files inside it instead"
                         .into(),
                 ));
             }
-            _ => return outcome(head, &mut reader).await,
+            _ => {
+                return match outcome(head, &mut reader).await {
+                    // It never got to the PIN.
+                    Err(Error::WrongPin) if opening.is_some() => Err(Error::Refused(
+                        "that machine's Portal is too old to check the PIN — update it".into(),
+                    )),
+                    outcome => outcome,
+                };
+            }
         }
     }
     if !proven {
@@ -241,8 +272,7 @@ async fn outcome(head: Head, reader: &mut (impl AsyncBufRead + Unpin)) -> Result
     reader.take(length).read_to_end(&mut body).await?;
     let reason = String::from_utf8_lossy(&body).trim().to_string();
     Err(match reason.as_str() {
-        WRONG_PIN => Error::WrongPin,
         "" => Error::Refused(format!("refused by the other machine (status {})", head.status)),
-        _ => Error::Refused(reason),
+        _ => Error::refused(reason),
     })
 }

@@ -7,7 +7,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
-use chrono::{Local, SecondsFormat};
+use jiff::ZonedDateTime;
 use log::{Level, LevelFilter, Log, Metadata, Record};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
@@ -38,7 +38,7 @@ struct State {
 static LOGGER: OnceLock<Logger> = OnceLock::new();
 
 pub fn now() -> String {
-    Local::now().to_rfc3339_opts(SecondsFormat::Secs, true)
+    ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%:z").to_string()
 }
 
 pub fn start(app: AppHandle, path: PathBuf) {
@@ -105,7 +105,7 @@ impl Log for Logger {
             level: record.level().as_str().to_lowercase(),
             message: record.args().to_string(),
         };
-        let stamp = Local::now().to_rfc3339_opts(SecondsFormat::Millis, true);
+        let stamp = ZonedDateTime::now().strftime("%Y-%m-%dT%H:%M:%S%.3f%:z");
         // One entry, one line: messages can quote what other machines send.
         let line = format!("{stamp} {:<5} {}\n", record.level(), entry.message.replace('\n', " "));
 
@@ -125,4 +125,15 @@ impl Log for Logger {
     }
 
     fn flush(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn times_are_ones_the_page_can_read() {
+        let now = super::now();
+        let read: jiff::Timestamp = now.parse().unwrap();
+        assert!(read.duration_since(jiff::Timestamp::now()).abs().as_secs() < 5, "{now}");
+        assert_eq!(now.len(), "2026-12-29T23:17:25+05:30".len(), "{now}");
+    }
 }

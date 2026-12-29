@@ -9,8 +9,8 @@ tauri-build = { version = "2", features = [] }
 
 [dependencies]
 arboard = { version = "3", default-features = false, features = ["wayland-data-control"] }
-chrono = { version = "0.4", default-features = false, features = ["clock"] }
 gethostname = "1"
+jiff = "1.1.1" # before it, a logger that asked for the time could hang
 log.workspace = true
 portal-core = { path = "../core" }
 serde.workspace = true

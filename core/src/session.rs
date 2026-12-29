@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::mem::{Discriminant, discriminant};
+use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -14,6 +15,7 @@ use tokio::time::{sleep, timeout};
 use crate::Error;
 use crate::awake;
 use crate::capture::{self, Capture};
+use crate::error::{TOO_MANY, VERSION_MISMATCH, WRONG_PIN};
 use crate::inject::{self, Injector};
 use crate::protocol::{Control, Event, MAX_CLIPBOARD_BYTES, PROTOCOL_VERSION};
 use crate::secure::{self, Binding};
@@ -24,14 +26,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long an incoming connection may hold the session slot without
 /// introducing itself. Otherwise anyone could lock everyone else out.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
-/// The cost of a wrong PIN.
-const WRONG_PIN_DELAY: Duration = Duration::from_secs(1);
+/// How many wrong PINs are just typos, how long the wait is after the last of
+/// them, and what it can double up to. That's under 300 tries a day.
+const FREE_GUESSES: u32 = 3;
+const FIRST_WAIT: Duration = Duration::from_secs(5);
+const LONGEST_WAIT: Duration = Duration::from_secs(300);
 /// How long the controlling machine has to let go once asked.
 const RELEASE_GRACE: Duration = Duration::from_secs(2);
 const INJECT_ERROR_INTERVAL: Duration = Duration::from_secs(5);
-
-const VERSION_MISMATCH: &str = "protocol version mismatch";
-const WRONG_PIN: &str = "wrong or missing PIN";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -75,12 +77,41 @@ pub struct Session {
     name: String,
     host: Arc<dyn Host>,
     inner: Mutex<Inner>,
-    /// Held across the delay after a wrong PIN, so parallel guesses queue up
-    /// behind it: one per second in total, not per connection.
-    ///
-    /// ponytail: that lets one machine spamming guesses delay everyone. Make
-    /// it per source address if that ever happens.
-    pin_check: tokio::sync::Mutex<()>,
+    guesses: Mutex<Guesses>,
+}
+
+/// Wrong PINs since the last right one, and when the next try is allowed.
+/// `None` is everyone who never had it right, together: another address isn't
+/// a way around the wait. Machines that did are counted by themselves, so
+/// somebody guessing can't keep them out.
+#[derive(Default)]
+struct Guesses(HashMap<Option<IpAddr>, (u32, Instant)>);
+
+impl Guesses {
+    /// Takes one guess. Only what this returns may leave this machine: during
+    /// a wait that doesn't say whether the PIN was right.
+    fn judge(&mut self, from: IpAddr, right: bool, now: Instant) -> Result<(), String> {
+        let who = Some(from).filter(|ip| self.0.contains_key(&Some(*ip)));
+        let (wrong, next) = self.0.entry(who).or_insert((0, now));
+        let wait = next.saturating_duration_since(now);
+        if !wait.is_zero() {
+            let wait = match wait.as_secs() + 1 {
+                seconds @ ..60 => format!("{} seconds", seconds.max(2)),
+                seconds => format!("{} minutes", seconds.div_ceil(60)),
+            };
+            return Err(format!("{TOO_MANY} were tried there. Try again in {wait}."));
+        }
+        if right {
+            *wrong = 0;
+            self.0.insert(Some(from), (0, now));
+            return Ok(());
+        }
+        *wrong += 1;
+        if let Some(doublings) = wrong.checked_sub(FREE_GUESSES) {
+            *next = now + (FIRST_WAIT * (1 << doublings.min(10))).min(LONGEST_WAIT);
+        }
+        Err(WRONG_PIN.into())
+    }
 }
 
 struct Inner {
@@ -124,13 +155,14 @@ impl Session {
     pub fn new(name: impl Into<String>, host: Arc<dyn Host>) -> Arc<Session> {
         let inner =
             Inner { state: State::Idle, conn: None, announced: false, pin: String::new(), keep_awake: true };
-        Arc::new(Session { name: name.into(), host, inner: Mutex::new(inner), pin_check: Default::default() })
+        Arc::new(Session { name: name.into(), host, inner: Mutex::new(inner), guesses: Default::default() })
     }
 
     /// What incoming connections must prove, "" for nothing. Outgoing ones
     /// present the target's PIN instead.
     pub fn set_pin(&self, pin: impl Into<String>) {
         self.inner.lock().unwrap().pin = pin.into();
+        *self.guesses.lock().unwrap() = Guesses::default();
     }
 
     /// Takes effect on the next session.
@@ -210,17 +242,27 @@ impl Session {
         }
     }
 
-    async fn check_pin(&self, binding: &Binding, proof: &str) -> bool {
+    /// Has a caller prove it knows the PIN. `opening` is its `secure::open`;
+    /// `ask` sends it our answer and returns its proof. Returns our own proof,
+    /// "" without a PIN, or the reason to refuse it.
+    async fn check_pin(
+        &self,
+        from: SocketAddr,
+        binding: &Binding,
+        opening: &str,
+        ask: impl AsyncFnOnce(String) -> Result<String, String>,
+    ) -> Result<String, String> {
         let pin = self.pin();
         if pin.is_empty() {
-            return true;
+            return Ok(String::new());
         }
-        let _one_at_a_time = self.pin_check.lock().await;
-        let ok = secure::verify_auth_proof(&pin, binding, proof);
-        if !ok {
-            sleep(WRONG_PIN_DELAY).await;
+        if opening.is_empty() {
+            return Err(WRONG_PIN.into()); // hasn't been told it needs one: no guess
         }
-        ok
+        let (proofs, answer) = secure::answer(&pin, binding, opening).ok_or(VERSION_MISMATCH)?;
+        let right = ask(answer).await? == proofs.caller;
+        self.guesses.lock().unwrap().judge(from.ip().to_canonical(), right, Instant::now())?;
+        Ok(proofs.answerer)
     }
 
     /// Keeps the machine awake until dropped. Never finishes. Runs beside the
@@ -244,16 +286,24 @@ impl Session {
             // Files run beside sessions and never touch the slot, but the
             // same PIN guards both.
             Incoming::Transfer(mut transfer) => {
-                if !self.check_pin(&transfer.binding, &transfer.auth).await {
-                    log::warn!("Refused a file from {}: {WRONG_PIN}", transfer.peer.ip().to_canonical());
-                    return transfer.finish(Err(WRONG_PIN)).await;
-                }
-                let pin = self.pin();
-                if !pin.is_empty() {
-                    let proof = secure::responder_proof(&pin, &transfer.binding);
-                    if transfer.prove(&proof).await.is_err() {
-                        return;
+                let (peer, binding, auth) = (transfer.peer, transfer.binding, transfer.auth.clone());
+                let ask = async |answer: String| transfer.ask_proof(&answer).await.map_err(|e| e.to_string());
+                let proof = match self.check_pin(peer, &binding, &auth, ask).await {
+                    Ok(proof) => proof,
+                    Err(why) => {
+                        log::warn!("Refused a file from {}: {why}", peer.ip().to_canonical());
+                        // Shown to whoever sent it, as it is.
+                        let why = match why.as_str() {
+                            VERSION_MISMATCH => {
+                                "the PIN is checked in a new way — update Portal on both machines"
+                            }
+                            why => why,
+                        };
+                        return transfer.finish(Err(why)).await;
                     }
+                };
+                if !proof.is_empty() && transfer.prove(&proof).await.is_err() {
+                    return;
                 }
                 self.host.on_transfer(transfer).await;
             }
@@ -295,16 +345,28 @@ impl Session {
                 refuse(VERSION_MISMATCH).await;
                 return Err(VERSION_MISMATCH.into());
             }
-            if !self.check_pin(&conn.binding, &auth).await {
-                self.host.on_problem(format!("Rejected {master:?} at {}: {WRONG_PIN}", conn.peer));
-                refuse(WRONG_PIN).await;
-                return Err(WRONG_PIN.into());
+            let ask = async |answer: String| {
+                conn.send_control(&Control::PinAnswer { auth: answer }).await?;
+                loop {
+                    if let Some(Control::PinProof { auth }) = next_control(&mut reader).await? {
+                        return Ok(auth);
+                    }
+                }
+            };
+            match self.check_pin(conn.peer, &conn.binding, &auth, ask).await {
+                Ok(proof) => Ok::<_, String>((master, proof)),
+                Err(why) => {
+                    if why == WRONG_PIN && !auth.is_empty() {
+                        self.host.on_problem(format!("Rejected {master:?} at {}: {why}", conn.peer));
+                    }
+                    refuse(&why).await;
+                    Err(why)
+                }
             }
-            Ok::<_, String>(master)
         })
         .await;
-        let master = match greeted {
-            Ok(Ok(master)) => master,
+        let (master, auth) = match greeted {
+            Ok(Ok(greeted)) => greeted,
             failed => {
                 let why = match failed {
                     Ok(Err(why)) => why,
@@ -326,8 +388,6 @@ impl Session {
         if let Some(warning) = inject::warnings() {
             self.host.on_problem(warning.into());
         }
-        let pin = self.pin();
-        let auth = if pin.is_empty() { String::new() } else { secure::responder_proof(&pin, &conn.binding) };
         let ack = Control::HelloAck { version: PROTOCOL_VERSION, child_name: self.name.clone(), auth };
         if conn.send_control(&ack).await.is_err() {
             return;
@@ -412,19 +472,32 @@ impl Session {
 
     /// Introduces this machine; returns the other one's name.
     async fn greet(&self, conn: &Conn, reader: &mut Reader, pin: &str) -> Result<String, Error> {
-        let auth = if pin.is_empty() { String::new() } else { secure::auth_proof(pin, &conn.binding) };
+        let (mut opening, auth) = match pin {
+            "" => (None, String::new()),
+            pin => secure::open(pin, &conn.binding).map(|(opening, auth)| (Some(opening), auth))?,
+        };
+        let mut expected = None;
         let hello = Control::Hello { version: PROTOCOL_VERSION, master_name: self.name.clone(), auth };
         conn.send_control(&hello).await.map_err(Error::Other)?;
         loop {
             match next_control(reader).await.map_err(Error::Other)? {
+                Some(Control::PinAnswer { auth }) => {
+                    let proofs = opening.take().and_then(|o| o.finish(&auth)).ok_or(Error::Unproven)?;
+                    let proof = Control::PinProof { auth: proofs.caller };
+                    conn.send_control(&proof).await.map_err(Error::Other)?;
+                    expected = Some(proofs.answerer);
+                }
                 Some(Control::HelloAck { child_name, auth, .. }) => {
-                    if !pin.is_empty() && !secure::verify_responder_proof(pin, &conn.binding, &auth) {
+                    if !pin.is_empty() && expected != Some(auth) {
                         return Err(Error::Unproven);
                     }
                     return Ok(child_name);
                 }
-                Some(Control::Error { reason }) if reason == WRONG_PIN => return Err(Error::WrongPin),
-                Some(Control::Error { reason }) => return Err(Error::Refused(reason)),
+                // It never got to the PIN, so it doesn't know this way of proving it.
+                Some(Control::Error { reason }) if reason == WRONG_PIN && opening.is_some() => {
+                    return Err(Error::Refused(VERSION_MISMATCH.into()));
+                }
+                Some(Control::Error { reason }) => return Err(Error::refused(reason)),
                 _ => {}
             }
         }
