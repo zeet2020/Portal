@@ -206,11 +206,12 @@ where
     Fut: Future<Output = ()> + Send + 'static,
 {
     let tls = identity.server_config().map_err(tls_error)?;
-    let tcp = TcpListener::from_std(bind(socket2::Type::STREAM, 0)?.into())?;
+    let (tcp, udp) = bind_pair()?;
+    let tcp = TcpListener::from_std(tcp.into())?;
     let port = tcp.local_addr()?.port();
 
     let mut tasks = JoinSet::new();
-    let quic = match listen_quic(tls.clone(), port) {
+    let quic = match udp.map_err(Error::from).and_then(|udp| listen_quic(tls.clone(), udp)) {
         Ok(endpoint) => {
             tasks.spawn(accept_quic(endpoint, on.clone()));
             true
@@ -222,6 +223,26 @@ where
     };
     tasks.spawn(accept_tcp(tcp, TlsAcceptor::from(Arc::new(tls)), on));
     Ok(Listener { port, quic, _tasks: tasks })
+}
+
+/// The same port number on TCP and UDP. Free on one doesn't mean free on the
+/// other: Windows sets aside whole blocks of ports for just one of them. If
+/// none will do for both, TCP goes ahead without UDP.
+fn bind_pair() -> io::Result<(socket2::Socket, io::Result<socket2::Socket>)> {
+    let mut unsuitable = Vec::new(); // held, so they aren't offered again
+    let why = loop {
+        let udp = match bind(socket2::Type::DGRAM, 0) {
+            Ok(udp) => udp,
+            Err(e) => break e,
+        };
+        let port = udp.local_addr()?.as_socket().map_or(0, |addr| addr.port());
+        match bind(socket2::Type::STREAM, port) {
+            Ok(tcp) => return Ok((tcp, Ok(udp))),
+            Err(e) if unsuitable.len() == 200 => break e,
+            Err(_) => unsuitable.push(udp),
+        }
+    };
+    Ok((bind(socket2::Type::STREAM, 0)?, Err(why)))
 }
 
 /// Binds every interface, IPv4 and IPv6 on one socket where the OS allows it.
@@ -242,7 +263,10 @@ fn bind(kind: socket2::Type, port: u16) -> io::Result<socket2::Socket> {
     open(Ipv6Addr::UNSPECIFIED.into()).or_else(|_: io::Error| open(Ipv4Addr::UNSPECIFIED.into()))
 }
 
-fn listen_quic(mut tls: tokio_rustls::rustls::ServerConfig, port: u16) -> Result<quinn::Endpoint, Error> {
+fn listen_quic(
+    mut tls: tokio_rustls::rustls::ServerConfig,
+    udp: socket2::Socket,
+) -> Result<quinn::Endpoint, Error> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let crypto = QuicServerConfig::try_from(tls).map_err(|e| Error::Other(e.to_string()))?;
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
@@ -250,9 +274,8 @@ fn listen_quic(mut tls: tokio_rustls::rustls::ServerConfig, port: u16) -> Result
     // The LAN check happens when a connection is accepted. Letting one move
     // to another address afterwards would step around it.
     config.migration(false);
-    let socket = bind(socket2::Type::DGRAM, port)?.into();
     let runtime = Arc::new(quinn::TokioRuntime);
-    Ok(quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(config), socket, runtime)?)
+    Ok(quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(config), udp.into(), runtime)?)
 }
 
 async fn accept_tcp<F, Fut>(listener: TcpListener, tls: TlsAcceptor, on: F)
@@ -364,6 +387,17 @@ mod tests {
         for carrier in [Carrier::WebSocket, Carrier::Quic] {
             let refused = dial(carrier, "8.8.8.8", 443, None).await.err();
             assert!(matches!(refused, Some(Error::NotLocal)), "{refused:?}");
+        }
+    }
+
+    /// Windows hands out ports in order, so many at once walk into the blocks
+    /// it has set aside.
+    #[test]
+    fn both_protocols_get_the_same_port() {
+        let held: Vec<_> = (0..200).map(|_| bind_pair().unwrap()).collect();
+        for (tcp, udp) in &held {
+            let port = |socket: &socket2::Socket| socket.local_addr().unwrap().as_socket().unwrap().port();
+            assert_eq!(port(tcp), port(udp.as_ref().unwrap()));
         }
     }
 
