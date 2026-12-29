@@ -234,7 +234,7 @@ export function App() {
 
     // Ask once at start, then daily: Portal tends to run for weeks from the
     // tray. A failed check is silent — being offline is not news. The backend
-    // returns nothing when checks are off or this is a dev build.
+    // returns nothing when checks are off, and an error from a dev build.
     useEffect(() => {
         if (!settings.checkUpdates) {
             setUpdate(null);

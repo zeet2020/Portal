@@ -13,7 +13,7 @@ const setSwitch = (name: string) => (on: boolean) => invoke<void>("set_switch", 
 
 export const Backend = {
     About: () => invoke<AboutInfo>("about"),
-    CheckUpdate: () => invoke<UpdateInfo>("check_update"),
+    CheckUpdate: (asked = false) => invoke<UpdateInfo>("check_update", { asked }),
     ChooseDownloadDir: () => invoke<string>("choose_download_dir"),
     ClearLogs: () => invoke<void>("clear_logs"),
     Connect: (key: string) => invoke<void>("connect", { key }),

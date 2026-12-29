@@ -659,9 +659,10 @@ pub fn log_file() -> String {
     logs::file()
 }
 
+/// `asked`: by a person, just now. That works with the daily check off.
 #[tauri::command]
-pub async fn check_update(app: Shared<'_>) -> Result<Update, String> {
-    if !app.store.settings().check_updates {
+pub async fn check_update(app: Shared<'_>, asked: bool) -> Result<Update, String> {
+    if !asked && !app.store.settings().check_updates {
         return Ok(Update::default());
     }
     spawn_blocking(update::check).await.map_err(|e| e.to_string())?
