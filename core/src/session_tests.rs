@@ -25,6 +25,8 @@ type File = (String, Vec<u8>);
 struct Fake {
     states: Mutex<Vec<(State, String)>>,
     clipboard: Mutex<Vec<String>>,
+    paste_target: Mutex<Option<paste::Target>>,
+    copied: Mutex<Option<Copied>>,
     injected: Arc<Mutex<Vec<Event>>>,
     /// The fake keyboard: what the current grab reads from.
     keyboard: Mutex<Arc<Shared>>,
@@ -55,6 +57,12 @@ impl Host for Fake {
     fn on_problem(&self, _: String) {}
     fn on_clipboard(&self, text: String) {
         self.clipboard.lock().unwrap().push(text);
+    }
+    fn on_paste_target(&self, target: paste::Target) {
+        *self.paste_target.lock().unwrap() = Some(target);
+    }
+    fn on_copied(&self, copied: Copied) {
+        *self.copied.lock().unwrap() = Some(copied);
     }
     fn on_transfer(&self, mut transfer: Transfer) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         let (refuse, files) = (self.refuse.load(SeqCst), self.files.clone());
@@ -103,6 +111,17 @@ fn machine(name: &str) -> Machine {
 impl Machine {
     async fn jump(&self, carrier: Carrier, port: u16, pin: &str) -> Result<String, Error> {
         self.session.connect(carrier, "127.0.0.1", port, None, pin).await
+    }
+    fn key(&self) -> String {
+        Identity::load_or_create(self._dir.path(), "").unwrap().fingerprint
+    }
+    async fn invite(&self, other: &Machine) -> paste::Target {
+        self.session.invite_files(self.listener.port, self.key()).await.unwrap();
+        eventually("invited", 3, || other.fake.paste_target.lock().unwrap().is_some()).await;
+        other.fake.paste_target.lock().unwrap().take().unwrap()
+    }
+    async fn offer(&self, carrier: Carrier, to: &paste::Target, files: Vec<PathBuf>) -> Result<usize, Error> {
+        self.session.offer_files(to, files, carrier, self.listener.port, &self.key()).await
     }
     fn press(&self, event: Event) {
         self.fake.keyboard.lock().unwrap().push(event);
@@ -165,7 +184,8 @@ async fn a_session_ends_cleanly_every_way_it_can_and_starts_again() {
                 }
             }
             both_idle(&master, &child, 3).await;
-            assert_eq!(child.injected().last(), Some(&A_UP), "{carrier}, ended by {way}: key stuck down");
+            // Not always last: the hotkey's own Ctrl may be let go after it.
+            assert!(child.injected().contains(&A_UP), "{carrier}, ended by {way}: key stuck down");
         }
         let thrice =
             |state, name: &str| vec![[(state, name.to_string()), (State::Idle, String::new())]; 3].concat();
@@ -206,7 +226,7 @@ async fn guessing_side_by_side_gains_nothing() {
     let port = child.listener.port;
     child.session.set_pin("1234");
     let send = move |pin: &'static str| async move {
-        let offer = Offer { name: "f", size: 1, folder: None };
+        let offer = Offer { name: "f", size: 1, folder: None, ticket: "" };
         transport::send(Carrier::WebSocket, "127.0.0.1", port, None, pin, offer, &b"x"[..]).await
     };
     for _ in 0..10 {
@@ -285,13 +305,14 @@ async fn versions_that_prove_the_pin_the_old_way_are_told_to_update() {
                 conn.close().await;
             }
             Incoming::Transfer(transfer) => transfer.finish(Err(WRONG_PIN)).await,
+            Incoming::Read(..) => unreachable!(),
         }
     })
     .unwrap();
     let master = machine("master");
     let refused = master.jump(Carrier::WebSocket, old.port, "1234").await;
     assert!(matches!(&refused, Err(Error::Refused(why)) if why == VERSION_MISMATCH), "{refused:?}");
-    let offer = Offer { name: "f", size: 1, folder: None };
+    let offer = Offer { name: "f", size: 1, folder: None, ticket: "" };
     let refused =
         transport::send(Carrier::WebSocket, "127.0.0.1", old.port, None, "1234", offer, &b"x"[..]).await;
     assert!(matches!(&refused, Err(Error::Refused(why)) if why.contains("too old")), "{refused:?}");
@@ -433,7 +454,7 @@ async fn files_arrive_whole_or_not_at_all() {
         let child = machine("child");
         let port = child.listener.port;
         let send = |pin: &'static str, name: &'static str, size: usize, data: Vec<u8>| async move {
-            let offer = Offer { name, size: size as u64, folder: None };
+            let offer = Offer { name, size: size as u64, folder: None, ticket: "" };
             transport::send(carrier, "127.0.0.1", port, None, pin, offer, &data[..]).await
         };
         let files = || std::mem::take(&mut *child.fake.files.lock().unwrap());
@@ -479,7 +500,7 @@ async fn a_folder_goes_across_in_one_piece() {
     folder.pack(&mut packed).await.unwrap();
     for carrier in BOTH {
         let child = machine("child");
-        let offer = Offer { name: "stuff", size: folder.size, folder: Some(200) };
+        let offer = Offer { name: "stuff", size: folder.size, folder: Some(200), ticket: "" };
         transport::send(carrier, "127.0.0.1", child.listener.port, None, "", offer, &packed[..])
             .await
             .unwrap();
@@ -489,6 +510,163 @@ async fn a_folder_goes_across_in_one_piece() {
             let text = std::fs::read_to_string(landed.join(format!("sub/{i}"))).unwrap();
             assert_eq!(text, i.to_string().repeat(i));
         }
+    }
+}
+
+/// Copy there, come back, paste here. Neither machine knows the other's PIN
+/// for this direction, and nobody is asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn word_of_copied_files_follows_a_session_and_only_that_one() {
+    let files = tempfile::tempdir().unwrap();
+    std::fs::write(files.path().join("a.txt"), "abc").unwrap();
+    let copied = || vec![files.path().join("a.txt")];
+    for carrier in BOTH {
+        let (master, child) = (machine("master"), machine("child"));
+        master.session.set_pin("9999");
+        master.jump(carrier, child.listener.port, "").await.unwrap();
+        eventually("both up", 3, || child.fake.states.lock().unwrap().len() == 1).await;
+        let there = child.invite(&master).await;
+        let back = master.invite(&child).await;
+        assert_eq!(master.offer(carrier, &there, copied()).await.unwrap(), 1);
+        assert_eq!(child.fake.copied.lock().unwrap().take().unwrap().files, 1);
+
+        master.session.disconnect().await;
+        both_idle(&master, &child, 3).await;
+        child.offer(carrier, &back, copied()).await.unwrap();
+        assert!(master.fake.copied.lock().unwrap().take().is_some());
+
+        let made_up = paste::Target { ticket: secure::random_id(), ..back.clone() };
+        assert!(matches!(child.offer(carrier, &made_up, copied()).await, Err(Error::Refused(_))));
+        let impostor = paste::Target { key: "someone else".into(), ..back.clone() };
+        assert!(child.offer(carrier, &impostor, copied()).await.is_err());
+        // The next session, which nobody was invited in, ends this one's.
+        master.jump(carrier, child.listener.port, "").await.unwrap();
+        assert!(matches!(child.offer(carrier, &back, copied()).await, Err(Error::Refused(_))));
+        assert!(master.fake.copied.lock().unwrap().is_none());
+    }
+}
+
+/// The whole way, to a program that knows nothing about any of this.
+#[cfg(target_os = "linux")]
+#[tokio::test(flavor = "multi_thread")]
+async fn pasting_reads_from_the_other_machine() {
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::unix::fs::FileExt;
+
+    let (from, at) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let board = match paste::Pasteboard::new(&at.path().join("paste"), tokio::runtime::Handle::current()) {
+        Ok(board) => board,
+        Err(e) => return eprintln!("skipped: {e}"),
+    };
+    let there = |name: &str| from.path().join(name);
+    std::fs::create_dir_all(there("trip/deep/empty")).unwrap();
+    std::fs::write(there("trip/deep/x.txt"), "deep").unwrap();
+    std::fs::write(there("trip/nothing"), "").unwrap();
+    for i in 0..500 {
+        std::fs::write(there(&format!("trip/{i}")), i.to_string()).unwrap();
+    }
+    let big: Vec<u8> = (0..20_000_003u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(there("caf\u{e9} #1.bin"), &big).unwrap();
+    let old = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000);
+    std::fs::File::options().write(true).open(there("caf\u{e9} #1.bin")).unwrap().set_modified(old).unwrap();
+
+    let mut open = None;
+    for carrier in BOTH {
+        let (master, child) = (machine("master"), machine("child"));
+        master.jump(carrier, child.listener.port, "").await.unwrap();
+        eventually("both up", 3, || child.fake.states.lock().unwrap().len() == 1).await;
+        let back = master.invite(&child).await;
+        master.session.disconnect().await;
+        both_idle(&master, &child, 3).await;
+        let copied = vec![there("caf\u{e9} #1.bin"), there("trip")];
+        assert_eq!(child.offer(carrier, &back, copied).await.unwrap(), 503);
+        let paths = board.add(master.fake.copied.lock().unwrap().take().unwrap(), carrier);
+        let (big, old) = (big.clone(), old);
+        let dir = from.path().to_path_buf();
+        let read = move || {
+            let [file, trip] = &paths[..] else { panic!("{paths:?}") };
+            assert_eq!(file.file_name().unwrap(), "caf\u{e9} #1.bin");
+            let info = file.metadata().unwrap();
+            assert_eq!((info.len(), info.modified().unwrap()), (big.len() as u64, old));
+            assert!(std::fs::read(file).unwrap() == big, "contents differ");
+
+            // Not in order, and past the end.
+            let mut open = std::fs::File::open(file).unwrap();
+            let mut some = [0; 1000];
+            for at in [19_000_000, 5, 12_345_678] {
+                open.read_exact_at(&mut some, at as u64).unwrap();
+                assert_eq!(some, big[at..at + 1000]);
+            }
+            open.seek(SeekFrom::End(-3)).unwrap();
+            assert_eq!(open.read_to_end(&mut Vec::new()).unwrap(), 3);
+
+            let same = std::process::Command::new("diff").arg("-r").arg(trip).arg(dir.join("trip")).status();
+            assert!(same.unwrap().success());
+            assert!(std::fs::write(trip.join("new"), "").is_err(), "it can be written to");
+        };
+        tokio::task::spawn_blocking(read).await.unwrap();
+
+        // Everything below is read for the first time: the system remembers
+        // what it has read before.
+        let read = |path: PathBuf| tokio::task::spawn_blocking(move || std::fs::read(path));
+        let again = async |names: &[&str]| {
+            names.iter().for_each(|name| std::fs::write(there(name), "as copied").unwrap());
+            child.offer(carrier, &back, names.iter().map(|name| there(name)).collect()).await.unwrap();
+            board.add(master.fake.copied.lock().unwrap().take().unwrap(), carrier)
+        };
+        let paths = again(&["one", "two"]).await;
+        std::fs::write(there("one"), "since then").unwrap();
+        assert!(read(paths[0].clone()).await.unwrap().is_err(), "passed for what was copied");
+        assert_eq!(read(paths[1].clone()).await.unwrap().unwrap(), b"as copied");
+
+        let paths = again(&["one"]).await;
+        child.session.withdraw_files();
+        assert!(read(paths[0].clone()).await.unwrap().is_err(), "read without leave");
+
+        let paths = again(&["one"]).await;
+        drop(child.listener);
+        let start = Instant::now();
+        assert!(read(paths[0].clone()).await.unwrap().is_err());
+        assert!(start.elapsed() < Duration::from_secs(8), "took {:?}", start.elapsed());
+        open = Some(std::fs::File::open(&paths[0]).unwrap());
+    }
+    // Quitting doesn't wait for a program that is in the middle of something.
+    let start = Instant::now();
+    tokio::task::spawn_blocking(move || drop(board)).await.unwrap();
+    assert!(start.elapsed() < Duration::from_secs(5), "took {:?}", start.elapsed());
+    drop(open);
+}
+
+/// The same through the clipboard, as the file manager would do it. Replaces
+/// what is on it, so only where that has been asked for.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread")]
+async fn pasting_reads_from_the_other_machine() {
+    if std::env::var_os("PORTAL_CLIPBOARD_TEST").is_none() {
+        return eprintln!("skipped: set PORTAL_CLIPBOARD_TEST to let it use the clipboard");
+    }
+    let from = tempfile::tempdir().unwrap();
+    std::fs::create_dir(from.path().join("trip")).unwrap();
+    let big: Vec<u8> = (0..9_000_001u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(from.path().join("trip/big.bin"), &big).unwrap();
+    std::fs::write(from.path().join("a.txt"), "abc").unwrap();
+    let board = paste::Pasteboard::new(tokio::runtime::Handle::current()).unwrap();
+    for carrier in BOTH {
+        let (master, child) = (machine("master"), machine("child"));
+        master.jump(carrier, child.listener.port, "").await.unwrap();
+        eventually("both up", 3, || child.fake.states.lock().unwrap().len() == 1).await;
+        let back = master.invite(&child).await;
+        let copied = vec![from.path().join("a.txt"), from.path().join("trip")];
+        child.offer(carrier, &back, copied).await.unwrap();
+        let copied = master.fake.copied.lock().unwrap().take().unwrap();
+        board.offer(copied, carrier).unwrap();
+        let expected = [
+            ("a.txt".into(), Some(b"abc".to_vec())),
+            ("trip".into(), None),
+            (r"trip\big.bin".into(), Some(big.clone())),
+        ];
+        let pasted = tokio::task::spawn_blocking(|| std::thread::spawn(paste::paste_all).join().unwrap());
+        assert!(pasted.await.unwrap() == expected, "{carrier}: something else was pasted");
     }
 }
 

@@ -6,6 +6,7 @@ use std::fmt;
 use std::future::Future;
 use std::mem::{Discriminant, discriminant};
 use std::net::{IpAddr, SocketAddr};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,9 +18,10 @@ use crate::awake;
 use crate::capture::{self, Capture};
 use crate::error::{TOO_MANY, VERSION_MISMATCH, WRONG_PIN};
 use crate::inject::{self, Injector};
+use crate::paste::{self, Copied, Shelf};
 use crate::protocol::{Control, Event, MAX_CLIPBOARD_BYTES, PROTOCOL_VERSION};
 use crate::secure::{self, Binding};
-use crate::transport::{Carrier, Conn, Frame, Incoming, Reader, Transfer, Verify};
+use crate::transport::{Carrier, Conn, Frame, Incoming, Reader, Transfer, Verify, respond};
 
 /// Budget for reaching a machine and getting its answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -31,6 +33,9 @@ const HELLO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 1
 const FREE_GUESSES: u32 = 3;
 const FIRST_WAIT: Duration = Duration::from_secs(5);
 const LONGEST_WAIT: Duration = Duration::from_secs(300);
+/// How long after a session files copied during it may still start arriving.
+/// The machine that was controlled only sends them once it's over.
+const TICKET_LIFE: Duration = Duration::from_secs(120);
 /// How long the controlling machine has to let go once asked.
 const RELEASE_GRACE: Duration = Duration::from_secs(2);
 const INJECT_ERROR_INTERVAL: Duration = Duration::from_secs(5);
@@ -61,6 +66,10 @@ pub trait Host: Send + Sync + 'static {
     /// Something the user should see. The session copes on its own.
     fn on_problem(&self, message: String);
     fn on_clipboard(&self, text: String);
+    /// The other machine takes files copied here, until the next session.
+    fn on_paste_target(&self, target: paste::Target);
+    /// Files copied on the other machine, to be pasted here.
+    fn on_copied(&self, copied: Copied);
     /// A file whose sender has already passed the PIN check.
     fn on_transfer(&self, transfer: Transfer) -> Pin<Box<dyn Future<Output = ()> + Send>>;
 
@@ -78,6 +87,9 @@ pub struct Session {
     host: Arc<dyn Host>,
     inner: Mutex<Inner>,
     guesses: Mutex<Guesses>,
+    /// Files copied here that another machine may read. Outlasts the session:
+    /// they are pasted whenever that person gets round to it.
+    shelf: Mutex<Option<Arc<Shelf>>>,
 }
 
 /// Wrong PINs since the last right one, and when the next try is allowed.
@@ -122,6 +134,9 @@ struct Inner {
     announced: bool,
     pin: String,
     keep_awake: bool,
+    /// What lets the other machine send files copied there.
+    ticket: String,
+    ended: Instant,
 }
 
 /// The claimed session slot. Dropping it returns to idle, whatever happened.
@@ -129,7 +144,11 @@ struct Slot(Arc<Session>);
 
 impl Slot {
     fn announce(&self, state: State, peer: &str) {
-        self.0.inner.lock().unwrap().announced = true;
+        {
+            let mut inner = self.0.inner.lock().unwrap();
+            inner.announced = true;
+            inner.ticket.clear(); // the last session's
+        }
         self.0.host.on_state(state, peer);
     }
 
@@ -145,6 +164,7 @@ impl Drop for Slot {
         inner.state = State::Idle;
         inner.conn = None;
         if std::mem::take(&mut inner.announced) {
+            inner.ended = Instant::now();
             drop(inner);
             self.0.host.on_state(State::Idle, "");
         }
@@ -153,9 +173,22 @@ impl Drop for Slot {
 
 impl Session {
     pub fn new(name: impl Into<String>, host: Arc<dyn Host>) -> Arc<Session> {
-        let inner =
-            Inner { state: State::Idle, conn: None, announced: false, pin: String::new(), keep_awake: true };
-        Arc::new(Session { name: name.into(), host, inner: Mutex::new(inner), guesses: Default::default() })
+        let inner = Inner {
+            state: State::Idle,
+            conn: None,
+            announced: false,
+            pin: String::new(),
+            keep_awake: true,
+            ticket: String::new(),
+            ended: Instant::now(),
+        };
+        Arc::new(Session {
+            name: name.into(),
+            host,
+            inner: Mutex::new(inner),
+            guesses: Default::default(),
+            shelf: Default::default(),
+        })
     }
 
     /// What incoming connections must prove, "" for nothing. Outgoing ones
@@ -236,9 +269,59 @@ impl Session {
         }
     }
 
-    fn receive_clipboard(&self, text: String) {
-        if text.len() <= MAX_CLIPBOARD_BYTES {
-            self.host.on_clipboard(text);
+    /// Lets the other machine say what files were copied there, to `port`
+    /// here, where `key` answers. Nothing when idle. That takes neither the PIN
+    /// nor anyone's approval: whoever this reaches was let into the session.
+    pub async fn invite_files(&self, port: u16, key: String) -> Result<(), String> {
+        let ticket = secure::random_id();
+        let conn = {
+            let mut inner = self.inner.lock().unwrap();
+            let Some(conn) = inner.conn.clone().filter(|_| inner.announced) else { return Ok(()) };
+            inner.ticket.clone_from(&ticket);
+            conn
+        };
+        conn.send_control(&Control::PasteHere { port, key, ticket }).await
+    }
+
+    /// Tells the machine at `to` about files copied here, and lets it read
+    /// them until others are copied. `port` and `key` are this machine's.
+    /// Returns how many there are.
+    pub async fn offer_files(
+        &self,
+        to: &paste::Target,
+        files: Vec<PathBuf>,
+        carrier: Carrier,
+        port: u16,
+        key: &str,
+    ) -> Result<usize, Error> {
+        let shelf = tokio::task::spawn_blocking(move || Shelf::new(&files)).await;
+        let shelf = Arc::new(shelf.map_err(std::io::Error::other)??);
+        *self.shelf.lock().unwrap() = Some(shelf.clone());
+        shelf.announce(to, carrier, port, key).await?;
+        Ok(shelf.files())
+    }
+
+    /// Stops others from reading files copied here.
+    pub fn withdraw_files(&self) {
+        *self.shelf.lock().unwrap() = None;
+    }
+
+    fn admits(&self, ticket: &str) -> bool {
+        let inner = self.inner.lock().unwrap();
+        let current = inner.announced || inner.ended.elapsed() < TICKET_LIFE;
+        current && !inner.ticket.is_empty() && inner.ticket == ticket
+    }
+
+    /// What either side may say at any point in a session.
+    fn hear(&self, from: SocketAddr, message: Control) {
+        match message {
+            Control::Clipboard { text } if text.len() <= MAX_CLIPBOARD_BYTES => self.host.on_clipboard(text),
+            Control::PasteHere { port, key, ticket } => {
+                // Never an address it names: only the one it is talking from.
+                let host = from.ip().to_canonical().to_string();
+                self.host.on_paste_target(paste::Target { host, port, key, ticket });
+            }
+            _ => {}
         }
     }
 
@@ -285,6 +368,33 @@ impl Session {
             Incoming::Session(conn, reader) => self.be_controlled(conn, reader).await,
             // Files run beside sessions and never touch the slot, but the
             // same PIN guards both.
+            Incoming::Read(mut link, ticket) => {
+                let shelf = self.shelf.lock().unwrap().clone().filter(|shelf| shelf.ticket == ticket);
+                let peer = link.peer;
+                let done = match shelf {
+                    Some(shelf) => shelf.serve(link).await,
+                    None => respond(&mut link.io, "403 Forbidden", "").await,
+                };
+                if let Err(e) = done {
+                    log::debug!("Reading of copied files by {peer} broke off: {e}");
+                }
+            }
+            Incoming::Transfer(mut transfer) if transfer.to_paste => {
+                if !self.admits(&transfer.auth) {
+                    log::warn!("Refused copied files from {}: no longer expected", transfer.peer);
+                    return transfer.finish(Err("that machine no longer expects copied files")).await;
+                }
+                match Copied::receive(&mut transfer).await {
+                    Ok(copied) => {
+                        self.host.on_copied(copied);
+                        transfer.finish(Ok(())).await;
+                    }
+                    Err(e) => {
+                        log::error!("Could not take copied files from {}: {e}", transfer.peer);
+                        transfer.finish(Err(&e.to_string())).await;
+                    }
+                }
+            }
             Incoming::Transfer(mut transfer) => {
                 let (peer, binding, auth) = (transfer.peer, transfer.binding, transfer.auth.clone());
                 let ask = async |answer: String| transfer.ask_proof(&answer).await.map_err(|e| e.to_string());
@@ -412,8 +522,8 @@ impl Session {
                         }
                     }
                     Ok(Frame::Text(text)) => {
-                        if let Ok(Control::Clipboard { text }) = serde_json::from_str(&text) {
-                            self.receive_clipboard(text);
+                        if let Ok(message) = serde_json::from_str(&text) {
+                            self.hear(conn.peer, message);
                         }
                     }
                     Err(why) => return why,
@@ -525,8 +635,8 @@ impl Session {
                     Ok(Some(Control::ControlRelease)) => {
                         return "Disconnect pressed on the other machine".into();
                     }
-                    Ok(Some(Control::Clipboard { text })) => self.receive_clipboard(text),
-                    Ok(_) => {}
+                    Ok(Some(message)) => self.hear(conn.peer, message),
+                    Ok(None) => {}
                     Err(why) => return why,
                 }
             }

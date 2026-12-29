@@ -7,6 +7,7 @@ pub mod discovery;
 mod error;
 pub mod inject;
 pub mod keymap;
+pub mod paste;
 pub mod protocol;
 pub mod secure;
 pub mod session;

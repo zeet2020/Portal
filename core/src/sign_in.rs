@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::Error;
 use crate::discovery::Discovery;
 use crate::inject::Injector;
+use crate::paste::{Copied, Target};
 use crate::secure::Identity;
 use crate::session::{Host, Session, State};
 use crate::transport::{self, Transfer};
@@ -126,6 +127,8 @@ impl Host for Hands {
         log::warn!("{message}");
     }
     fn on_clipboard(&self, _: String) {}
+    fn on_paste_target(&self, _: Target) {}
+    fn on_copied(&self, _: Copied) {}
     fn on_transfer(&self, transfer: Transfer) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(transfer.finish(Err("nobody is signed in on the other machine")))
     }

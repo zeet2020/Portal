@@ -16,7 +16,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWri
 use tokio::select;
 use tokio::time::{Instant, Sleep, sleep, timeout};
 
-use super::http::{FILE_PATH, FOLDER_PATH, Head, bad, read_head, respond};
+use super::http::{FILE_PATH, FOLDER_PATH, Head, TICKET, bad, read_head, respond};
 use super::{Carrier, Io, Link, Verify, dial};
 use crate::Error;
 use crate::secure::{self, Binding};
@@ -44,6 +44,10 @@ pub struct Transfer {
     pub size: Option<u64>,
     /// How many files are in it, if it's a folder. The sender's word only.
     pub folder: Option<u64>,
+    /// Whether it's a list of files copied on the other machine (see `paste`).
+    pub(crate) to_paste: bool,
+    /// What it gets in by: the ticket if it's such a list, else the start of
+    /// proving the PIN. Checked by the session before anyone else sees this.
     pub(crate) auth: String,
     pub(crate) binding: Binding,
     chunked: bool,
@@ -52,12 +56,14 @@ pub struct Transfer {
 
 impl Transfer {
     pub(super) fn new(link: Link, head: &Head) -> Transfer {
+        let ticket = head.header(TICKET);
         Transfer {
             peer: link.peer,
             name: head.header("x-portal-name").into(),
             size: head.header("content-length").parse().ok(),
             folder: (head.path == FOLDER_PATH).then(|| head.header("x-portal-files").parse().unwrap_or(0)),
-            auth: head.header("x-portal-auth").into(),
+            to_paste: !ticket.is_empty(),
+            auth: if ticket.is_empty() { head.header("x-portal-auth") } else { ticket }.into(),
             binding: link.binding,
             chunked: head.header("transfer-encoding").eq_ignore_ascii_case("chunked"),
             io: link.io,
@@ -158,6 +164,9 @@ pub struct Offer<'a> {
     pub size: u64,
     /// How many files are in it, if it's a folder.
     pub folder: Option<u64>,
+    /// From the receiver's `PasteHere`, for a list of copied files. It takes
+    /// the place of the PIN. "" for files sent in the ordinary way.
+    pub ticket: &'a str,
 }
 
 /// Sends the `offer.size` bytes of `content`. Returns once the receiver has
@@ -171,7 +180,7 @@ pub async fn send(
     offer: Offer<'_>,
     content: impl AsyncRead + Unpin,
 ) -> Result<(), Error> {
-    let Offer { name, size, folder } = offer;
+    let Offer { name, size, folder, ticket } = offer;
     let link =
         timeout(DIAL_TIMEOUT, dial(carrier, host, port, verify)).await.map_err(|_| Error::Timeout)??;
     let (mut reader, mut writer) = tokio::io::split(link.io);
@@ -190,8 +199,12 @@ pub async fn send(
         Some(files) => (FOLDER_PATH, format!("X-Portal-Files: {files}\r\n")),
         None => (FILE_PATH, String::new()),
     };
+    let ticket = match ticket {
+        "" => String::new(),
+        ticket => format!("{TICKET}: {ticket}\r\n"),
+    };
     let request = format!(
-        "POST {path} HTTP/1.1\r\nHost: portal\r\nX-Portal-Name: {name}\r\n{files}{auth}\
+        "POST {path} HTTP/1.1\r\nHost: portal\r\nX-Portal-Name: {name}\r\n{files}{auth}{ticket}\
          Expect: 100-continue\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n"
     );
     writer.write_all(request.as_bytes()).await?;

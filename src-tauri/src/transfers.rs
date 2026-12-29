@@ -196,7 +196,7 @@ impl App {
         self.emit("transfer:progress", &status);
 
         let verify = self.verifier(to);
-        let offer = Offer { name, size, folder };
+        let offer = Offer { name, size, folder, ticket: "" };
         let carrier = self.store.settings().transport;
         let progress = |inner| Progress { inner, app: self.clone(), status, reported: None };
         let sending = async {

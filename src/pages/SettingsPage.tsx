@@ -208,7 +208,7 @@ export function SettingsPage({ section, settings, settingsError, onChange, onToa
                         label="Share the clipboard during a session"
                         hint={
                             settings.clipboardSync
-                                ? "Copy on either machine, paste on the other. Only while a session is active."
+                                ? "Copy text, files or folders on one machine and paste on the other. Files are fetched as you paste, so both machines have to be on."
                                 : "Each machine keeps its own clipboard."
                         }
                     />

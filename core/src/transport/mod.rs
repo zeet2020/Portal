@@ -34,6 +34,7 @@ use crate::Error;
 use crate::secure::{self, BINDING_LABEL, Binding, Identity};
 
 pub use conn::{Conn, Frame, Reader};
+pub(crate) use http::{READ_PATH, ask, respond};
 pub use transfer::{Body, Offer, Transfer, send};
 
 /// How this machine reaches others.
@@ -75,10 +76,10 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
 pub(crate) type Io = BufReader<Box<dyn Stream>>;
 
 /// An open, encrypted byte stream to one peer.
-pub(crate) struct Link {
-    pub io: Io,
-    pub binding: Binding,
-    pub peer: SocketAddr,
+pub struct Link {
+    pub(crate) io: Io,
+    pub(crate) binding: Binding,
+    pub(crate) peer: SocketAddr,
 }
 
 impl Link {
@@ -216,6 +217,8 @@ fn quic_error(e: quinn::ConnectionError) -> Error {
 pub enum Incoming {
     Session(Arc<Conn>, Reader),
     Transfer(Transfer),
+    /// Someone pasting files copied here, and the ticket they have for it.
+    Read(Link, String),
 }
 
 /// The listening half of this machine. Dropping it stops both listeners;

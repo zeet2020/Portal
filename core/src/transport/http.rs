@@ -6,7 +6,7 @@ use std::io;
 
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
-use super::{Conn, Incoming, Link, Transfer};
+use super::{Conn, Incoming, Io, Link, Transfer};
 use crate::Error;
 
 pub(super) const SESSION_PATH: &str = "/ws";
@@ -14,6 +14,12 @@ pub(super) const FILE_PATH: &str = "/xfer";
 /// A path of its own, so a version that only knows files answers "not found"
 /// instead of saving a packed folder as one meaningless file.
 pub(super) const FOLDER_PATH: &str = "/folder";
+
+/// For reading files copied here, by whoever is pasting them. See `paste`.
+pub(crate) const READ_PATH: &str = "/read";
+
+/// Header for what gets files copied and pasted in, instead of a PIN.
+pub(super) const TICKET: &str = "X-Portal-Ticket";
 
 /// Longest request or response head accepted.
 const MAX_HEAD: u64 = 16 * 1024;
@@ -81,13 +87,27 @@ fn own(headers: &[httparse::Header<'_>]) -> Vec<(String, String)> {
     headers.iter().map(|h| (h.name.into(), String::from_utf8_lossy(h.value).trim().into())).collect()
 }
 
-pub(super) async fn respond(io: &mut (impl AsyncWrite + Unpin), status: &str, body: &str) -> io::Result<()> {
+pub(crate) async fn respond(io: &mut (impl AsyncWrite + Unpin), status: &str, body: &str) -> io::Result<()> {
     let response = format!(
         "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     io.write_all(response.as_bytes()).await?;
     io.flush().await
+}
+
+/// Asks for `path` with a ticket. The connection is then for whatever that is.
+pub(crate) async fn ask(link: Link, path: &str, ticket: &str) -> Result<Io, Error> {
+    let mut io = link.io;
+    let request = format!("POST {path} HTTP/1.1\r\nHost: portal\r\n{TICKET}: {ticket}\r\n\r\n");
+    io.write_all(request.as_bytes()).await?;
+    io.flush().await?;
+    let head = Head::response(&read_head(&mut io).await?)?;
+    match head.status {
+        200 => Ok(io),
+        403 => Err(Error::Refused("those files are no longer on offer there. Copy them again".into())),
+        status => Err(Error::Refused(format!("unexpected answer (status {status})"))),
+    }
 }
 
 /// Works out what a new connection is for. `None` when it was turned away.
@@ -110,6 +130,7 @@ pub(super) async fn route(mut link: Link) -> Result<Option<Incoming>, Error> {
             let (conn, reader) = Conn::accept(link).await;
             return Ok(Some(Incoming::Session(conn, reader)));
         }
+        ("POST", READ_PATH) => return Ok(Some(Incoming::Read(link, head.header(TICKET).into()))),
         ("POST", FILE_PATH | FOLDER_PATH) => return Ok(Some(Incoming::Transfer(Transfer::new(link, &head)))),
         _ => respond(&mut link.io, "404 Not Found", "").await?,
     }

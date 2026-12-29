@@ -12,6 +12,7 @@ use portal_core::Error;
 use portal_core::discovery::{Discovery, Peer, Sighting};
 #[cfg(windows)]
 use portal_core::inject::Injector;
+use portal_core::paste::{Copied, Pasteboard, Target};
 use portal_core::protocol::PROTOCOL_VERSION;
 use portal_core::secure::{Identity, KnownPeers};
 use portal_core::service;
@@ -37,7 +38,7 @@ pub struct App {
     pub session: Arc<Session>,
     id: String,
     name: String,
-    fingerprint: String,
+    pub fingerprint: String,
     known: Arc<KnownPeers>,
     listener: OnceLock<Listener>,
     discovery: Mutex<Option<Discovery>>,
@@ -50,6 +51,9 @@ pub struct App {
 
     pub clipboard: Arc<Mutex<Clipboard>>,
     sharing: Mutex<Option<JoinHandle<()>>>,
+    pub copied: Mutex<CopiedHere>,
+    /// Set up the first time files are copied on another machine.
+    pub pasteboard: Mutex<Option<Pasteboard>>,
 
     /// Incoming files waiting for an answer.
     pub questions: Mutex<HashMap<String, oneshot::Sender<bool>>>,
@@ -59,6 +63,13 @@ pub struct App {
     current: Mutex<(State, String)>,
     pub tray: Mutex<Option<tray::Contents>>,
     quitting: AtomicBool,
+}
+
+/// Files copied here, and who to tell, once both are known.
+#[derive(Default)]
+pub struct CopiedHere {
+    pub files: Option<Vec<PathBuf>>,
+    pub target: Option<Target>,
 }
 
 /// Something refused for want of a PIN.
@@ -80,8 +91,15 @@ impl Host for Hooks {
     fn on_state(&self, state: State, peer: &str) {
         let app = self.app();
         // Sharing lasts as long as the session: it travels on its connection.
-        if let Some(sharing) = app.sharing.lock().unwrap().take() {
+        let shared = app.sharing.lock().unwrap().take();
+        if let Some(sharing) = &shared {
             sharing.abort();
+        }
+        if state != State::Idle {
+            *app.copied.lock().unwrap() = CopiedHere::default();
+        } else if shared.is_some() {
+            let was = app.current.lock().unwrap().0;
+            clipboard::leave(app.clone(), was == State::BeingControlled);
         }
         match state {
             State::Controlling => log::info!("Jumped to {peer} — this keyboard and mouse now drive it"),
@@ -98,12 +116,23 @@ impl Host for Hooks {
     }
 
     fn on_problem(&self, message: String) {
-        log::error!("{message}");
-        let _ = self.0.emit("error", message);
+        self.app().problem(message);
     }
 
     fn on_clipboard(&self, text: String) {
         clipboard::receive(&self.app(), text);
+    }
+
+    fn on_paste_target(&self, target: Target) {
+        let app = self.app();
+        app.copied.lock().unwrap().target = Some(target);
+        if app.current.lock().unwrap().0 == State::Controlling {
+            app.send_copied();
+        }
+    }
+
+    fn on_copied(&self, copied: Copied) {
+        clipboard::receive_files(self.app(), copied);
     }
 
     fn on_transfer(&self, transfer: Transfer) -> Pin<Box<dyn Future<Output = ()> + Send>> {
@@ -151,6 +180,8 @@ impl App {
             retry: Mutex::default(),
             clipboard: Arc::default(),
             sharing: Mutex::default(),
+            copied: Mutex::default(),
+            pasteboard: Mutex::default(),
             questions: Mutex::default(),
             next_question: AtomicU64::new(1),
             incoming: Semaphore::new(MAX_INCOMING),
@@ -200,6 +231,30 @@ impl App {
     pub async fn stop(&self) {
         self.session.shutdown().await;
         drop(self.discovery.lock().unwrap().take());
+        drop(self.pasteboard.lock().unwrap().take());
+    }
+
+    /// Something the user should see.
+    pub fn problem(&self, message: String) {
+        log::error!("{message}");
+        let _ = self.handle.emit("error", message);
+    }
+
+    /// Tells the other machine about the files copied here, if there are any
+    /// and it wants to know.
+    pub fn send_copied(self: &Arc<Self>) {
+        let mut copied = self.copied.lock().unwrap();
+        let Some(target) = copied.target.clone() else { return };
+        let Some(files) = copied.files.take() else { return };
+        let app = self.clone();
+        tauri::async_runtime::spawn(async move {
+            let who = target.host.parse().map_or_else(|_| target.host.clone(), |ip| app.name_of(ip));
+            let carrier = app.store.settings().transport;
+            match app.session.offer_files(&target, files, carrier, app.port(), &app.fingerprint).await {
+                Ok(files) => log::info!("{files} files copied here can be pasted on {who}"),
+                Err(e) => app.problem(format!("The files copied here can't be pasted on {who}: {e}")),
+            }
+        });
     }
 
     pub fn quit(&self) {
@@ -211,7 +266,7 @@ impl App {
         self.quitting.load(Ordering::Relaxed)
     }
 
-    fn port(&self) -> u16 {
+    pub fn port(&self) -> u16 {
         self.listener.get().map_or(0, |l| l.port)
     }
 
@@ -606,8 +661,11 @@ pub async fn set_switch(app: Shared<'_>, switch: Switch, on: bool) -> Done {
             log::info!("Keep awake {word}");
         }
         Switch::ClipboardSync => {
-            if !on && let Some(sharing) = app.sharing.lock().unwrap().take() {
-                sharing.abort();
+            if !on {
+                if let Some(sharing) = app.sharing.lock().unwrap().take() {
+                    sharing.abort();
+                }
+                app.session.withdraw_files();
             }
             log::info!("Clipboard sharing {word}");
         }

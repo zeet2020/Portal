@@ -11,8 +11,10 @@
 //! Integers are big-endian; paths are UTF-8, relative, separated by "/". There
 //! is deliberately no way to express a link, a device or a permission.
 
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
@@ -144,7 +146,7 @@ async fn unpack(root: &Path, body: &mut (impl AsyncRead + Unpin), max: u64) -> i
 
 /// A folder about to be sent: what was in it when it was looked at.
 pub struct Folder {
-    entries: Vec<Entry>,
+    pub(crate) entries: Vec<Entry>,
     /// Bytes `pack` will write.
     pub size: u64,
     pub files: usize,
@@ -153,43 +155,93 @@ pub struct Folder {
     pub skipped: usize,
 }
 
-struct Entry {
-    from: PathBuf,
+pub(crate) struct Entry {
+    pub from: PathBuf,
     /// Relative to the folder, with "/" on every system.
-    path: String,
+    pub path: String,
     /// `None` for a folder.
-    size: Option<u64>,
+    pub size: Option<u64>,
+    pub modified: SystemTime,
 }
 
 impl Folder {
+    fn new() -> Folder {
+        Folder { entries: Vec::new(), size: 0, files: 0, skipped: 0 }
+    }
+
     /// Lists everything under `root`. Blocks on the disk.
     pub fn scan(root: &Path) -> io::Result<Folder> {
-        let mut folder = Folder { entries: Vec::new(), size: 0, files: 0, skipped: 0 };
-        let mut unread = vec![(root.to_path_buf(), String::new())];
+        let mut folder = Folder::new();
+        folder.read(vec![(root.to_path_buf(), String::new())])?;
+        Ok(folder)
+    }
+
+    /// The same for files and folders picked one by one, as if they were
+    /// together in a folder. A link among them is followed: it was picked.
+    pub fn gather(paths: &[PathBuf]) -> io::Result<Folder> {
+        let mut folder = Folder::new();
+        let mut unread = Vec::new();
+        let mut taken = HashSet::new();
+        for path in paths {
+            let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+            let name = path.file_name().ok_or_else(|| named(io::ErrorKind::InvalidInput.into()))?;
+            let mut name = name.to_string_lossy().into_owned();
+            while !taken.insert(name.clone()) {
+                name = format!("Copy of {name}"); // picked from search results, say
+            }
+            let info = std::fs::metadata(path).map_err(named)?;
+            let modified = info.modified().map_err(named)?;
+            if info.is_dir() {
+                unread.push((path.clone(), format!("{name}/")));
+                folder.add(path.clone(), name, None, modified)?;
+            } else if info.is_file() {
+                folder.add(path.clone(), name, Some(info.len()), modified)?;
+            } else {
+                folder.skipped += 1;
+            }
+        }
+        folder.read(unread)?;
+        Ok(folder)
+    }
+
+    fn add(
+        &mut self,
+        from: PathBuf,
+        path: String,
+        size: Option<u64>,
+        modified: SystemTime,
+    ) -> io::Result<()> {
+        if path.len() > u16::MAX.into() || self.entries.len() == MAX_ENTRIES {
+            return Err(io::Error::other("too many files, or too deeply nested"));
+        }
+        self.files += usize::from(size.is_some());
+        self.size += 1 + 2 + path.len() as u64 + size.map_or(0, |s| 8 + s);
+        self.entries.push(Entry { from, path, size, modified });
+        Ok(())
+    }
+
+    /// Adds what is in each folder, under the path that goes with it.
+    fn read(&mut self, mut unread: Vec<(PathBuf, String)>) -> io::Result<()> {
         while let Some((dir, prefix)) = unread.pop() {
             let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", dir.display()));
             for item in std::fs::read_dir(&dir).map_err(named)? {
                 let item = item.map_err(named)?;
                 let path = format!("{prefix}{}", item.file_name().to_string_lossy());
-                if path.len() > u16::MAX.into() || folder.entries.len() == MAX_ENTRIES {
-                    return Err(io::Error::other("too many files, or too deeply nested"));
-                }
                 let kind = item.file_type().map_err(named)?; // doesn't follow links
+                let info = item.metadata().map_err(named)?;
                 let size = if kind.is_dir() {
                     unread.push((item.path(), format!("{path}/")));
                     None
                 } else if kind.is_file() {
-                    folder.files += 1;
-                    Some(item.metadata().map_err(named)?.len())
+                    Some(info.len())
                 } else {
-                    folder.skipped += 1;
+                    self.skipped += 1;
                     continue;
                 };
-                folder.size += 1 + 2 + path.len() as u64 + size.map_or(0, |s| 8 + s);
-                folder.entries.push(Entry { from: item.path(), path, size });
+                self.add(item.path(), path, size, info.modified().map_err(named)?)?;
             }
         }
-        Ok(folder)
+        Ok(())
     }
 
     /// Writes out exactly `size` bytes, or fails.
@@ -316,6 +368,29 @@ mod tests {
         // Again: beside the first, never merged into it.
         let again = land_folder(to.path(), "trip v1.2", &bytes[..], MAX_BYTES).await.unwrap();
         assert_eq!(again, to.path().join("trip v1.2 (1)"));
+    }
+
+    #[tokio::test]
+    async fn things_picked_one_by_one_arrive_side_by_side() {
+        let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let at = |name: &str| from.path().join(name);
+        std::fs::create_dir_all(at("trip/a")).unwrap();
+        std::fs::create_dir(at("empty")).unwrap();
+        std::fs::write(at("trip/a/b.txt"), "deep").unwrap();
+        std::fs::write(at("note.txt"), "note").unwrap();
+        std::fs::write(at("not picked"), "").unwrap();
+
+        let folder = Folder::gather(&[at("note.txt"), at("trip"), at("empty")]).unwrap();
+        let mut bytes = Vec::new();
+        folder.pack(&mut bytes).await.unwrap();
+        assert_eq!((bytes.len() as u64, folder.files), (folder.size, 2));
+        let landed = land_folder(to.path(), "copied", &bytes[..], MAX_BYTES).await.unwrap();
+        assert_eq!(std::fs::read(landed.join("note.txt")).unwrap(), b"note");
+        assert_eq!(std::fs::read(landed.join("trip/a/b.txt")).unwrap(), b"deep");
+        assert!(landed.join("empty").is_dir());
+        assert_eq!(std::fs::read_dir(&landed).unwrap().count(), 3);
+
+        assert!(Folder::gather(&[at("gone")]).is_err());
     }
 
     #[tokio::test]

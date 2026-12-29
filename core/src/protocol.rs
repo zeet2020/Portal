@@ -67,6 +67,17 @@ pub enum Control {
         #[serde(default)]
         text: String,
     },
+    /// If files are copied on the receiving side, a list of them may be sent
+    /// here (see `paste`). It goes the way any file does, to `port`, but with
+    /// `ticket` instead of a PIN. `key` is who has to answer there.
+    PasteHere {
+        #[serde(default)]
+        port: u16,
+        #[serde(default)]
+        key: String,
+        #[serde(default)]
+        ticket: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

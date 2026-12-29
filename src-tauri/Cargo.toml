@@ -23,5 +23,9 @@ tauri-plugin-single-instance = "2"
 tokio.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 
+# Tauri's own, for the kind of clipboard Linux file managers read.
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.19"
+
 [dev-dependencies]
 tempfile = "3"

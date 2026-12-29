@@ -2,8 +2,8 @@
 
 Share one keyboard and mouse between computers on your local network. No
 account, no server. Pick a machine and **Jump to** it. The clipboard is shared
-while connected, and files and folders can be sent at any time. For Linux and
-Windows.
+while connected: text, and files and folders, which are fetched when you paste
+them. They can also be sent at any time. For Linux and Windows.
 
 **Double-tap Right Ctrl** to come back.
 
