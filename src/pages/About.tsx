@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Box, Button, Divider, Link, Paper, Stack, Typography } from "@mui/material";
+import { Box, Divider, Link, Paper, Stack, Typography } from "@mui/material";
 
 import { Backend, Browser, type AboutInfo } from "../lib/backend";
 
@@ -34,31 +34,12 @@ function Row({ label, value, hint, mono }: { label: string; value: string; hint?
 export function About() {
     const [info, setInfo] = useState<AboutInfo | null>(null);
     const [error, setError] = useState("");
-    const [checking, setChecking] = useState(false);
-    const [update, setUpdate] = useState<{ text: string; url?: string } | null>(null);
 
     useEffect(() => {
         Backend.About()
             .then(setInfo)
             .catch((err) => setError(String(err)));
     }, []);
-
-    // Asked for by hand, so unlike the daily check it always answers.
-    const checkNow = async () => {
-        setChecking(true);
-        try {
-            const found = await Backend.CheckUpdate(true);
-            setUpdate(
-                found.available
-                    ? { text: `${found.version} is available.`, url: found.url }
-                    : { text: "You have the latest version." },
-            );
-        } catch (err) {
-            setUpdate({ text: String(err) });
-        } finally {
-            setChecking(false);
-        }
-    };
 
     // "…" only while the call is in flight; a failure says so instead of
     // looking like it's still loading.
@@ -83,19 +64,6 @@ export function About() {
                     </Typography>
                 )}
                 <Row label="Version" value={info?.version || pending} />
-                <Stack direction="row" spacing={2} sx={{ alignItems: "center", pb: 1 }}>
-                    <Button size="small" variant="outlined" disabled={checking} onClick={() => void checkNow()}>
-                        {checking ? "Checking…" : "Check for updates"}
-                    </Button>
-                    <Typography variant="body2" role="status">
-                        {!checking && update?.text}{" "}
-                        {!checking && update?.url && (
-                            <Link component="button" variant="body2" onClick={() => Browser.OpenURL(update.url!)}>
-                                Download it
-                            </Link>
-                        )}
-                    </Typography>
-                </Stack>
                 <Row
                     label="Protocol"
                     value={info ? String(info.protocol) : pending}

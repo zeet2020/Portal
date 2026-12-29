@@ -31,9 +31,9 @@ struct Release {
 /// Blocks on the network.
 pub fn check() -> Result<Update, String> {
     if parse(VERSION).is_none() {
-        return Err("This is a development build, with no release to compare it to.".into());
+        return Ok(Update::default());
     }
-    let release = latest().map_err(|e| format!("Couldn't check for updates: {e}"))?;
+    let release = latest().map_err(|e| format!("update check: {e}"))?;
     if parse(&release.tag_name) <= parse(VERSION) {
         return Ok(Update::default());
     }
