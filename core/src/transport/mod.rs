@@ -351,7 +351,7 @@ where
 
 /// Whether an address is on the local network: loopback, private, or
 /// link-local. An IPv4 caller on a dual-stack socket shows up v6-mapped.
-fn is_lan(ip: IpAddr) -> bool {
+pub(crate) fn is_lan(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
         IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),

@@ -11,6 +11,7 @@ use tokio::task::AbortHandle;
 use tokio::time::{interval, timeout};
 
 use crate::Error;
+use crate::transport::is_lan;
 
 const SERVICE: &str = "_hidportal._tcp.local.";
 
@@ -200,9 +201,9 @@ fn clean(value: &str, max: usize) -> String {
 }
 
 /// A machine advertises every address it has, VPN and container adapters
-/// included. Prefer one on a subnet we share, then any IPv4. A loopback one
-/// would lead back here, and IPv6 link-local ones can't be dialled without
-/// knowing the interface.
+/// included. Prefer one on a subnet we share, then any IPv4. Public ones are
+/// refused at both ends, a loopback one would lead back here, and IPv6
+/// link-local ones can't be dialled without knowing the interface.
 fn reachable(addresses: &[IpAddr]) -> Option<IpAddr> {
     let local = if_addrs::get_if_addrs().unwrap_or_default();
     let shares_subnet = |ip: &IpAddr| {
@@ -214,8 +215,9 @@ fn reachable(addresses: &[IpAddr]) -> Option<IpAddr> {
             _ => false,
         })
     };
-    let dialable =
-        |ip: &&IpAddr| !ip.is_loopback() && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local());
+    let dialable = |ip: &&IpAddr| {
+        is_lan(**ip) && !ip.is_loopback() && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+    };
     let mut candidates: Vec<_> = addresses.iter().filter(dialable).collect();
     candidates.sort_by_key(|ip| (!shares_subnet(ip), ip.is_ipv6(), **ip));
     candidates.first().map(|ip| **ip)
@@ -236,7 +238,8 @@ mod tests {
         let ip = |s: &str| s.parse::<IpAddr>().unwrap();
         assert_eq!(reachable(&[ip("fe80::1"), ip("127.0.0.1"), ip("::1")]), None);
         assert_eq!(reachable(&[ip("fe80::1"), ip("fd00::1")]), Some(ip("fd00::1")));
-        assert_eq!(reachable(&[ip("fd00::1"), ip("203.0.113.9")]), Some(ip("203.0.113.9")));
+        assert_eq!(reachable(&[ip("2001:db8::1"), ip("203.0.113.9")]), None);
+        assert_eq!(reachable(&[ip("2001:db8::1"), ip("10.9.8.7"), ip("fd00::1")]), Some(ip("10.9.8.7")));
     }
 
     /// A machine that stops answering is unlisted, and comes back on its own.
