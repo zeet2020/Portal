@@ -2,6 +2,11 @@ import { useState } from "react";
 import {
     Box,
     Button,
+    Dialog,
+    DialogActions,
+    DialogContent,
+    DialogContentText,
+    DialogTitle,
     Divider,
     FormControlLabel,
     MenuItem,
@@ -57,13 +62,72 @@ function ToggleRow({
     );
 }
 
+/** Asks for a new PIN twice: a typo would lock out every other machine. */
+function PinDialog({
+    changing,
+    onCancel,
+    onSave,
+}: {
+    changing: boolean;
+    onCancel: () => void;
+    onSave: (pin: string) => void;
+}) {
+    const [pin, setPin] = useState("");
+    const [again, setAgain] = useState("");
+    // Not while the second one is still on its way to being the same.
+    const differs = !pin.startsWith(again);
+    const field = { fullWidth: true, size: "small", type: "password" } as const;
+    return (
+        <Dialog open onClose={onCancel} fullWidth maxWidth="xs">
+            <form
+                onSubmit={(e) => {
+                    e.preventDefault();
+                    if (pin && pin === again) onSave(pin);
+                }}
+            >
+                <DialogTitle>{changing ? "Change the PIN" : "Set a PIN"}</DialogTitle>
+                <DialogContent>
+                    <DialogContentText variant="body2" sx={{ mb: 2 }}>
+                        Other machines need it to connect to this one. Short ones can be guessed: 12 or
+                        more random letters and digits are best.
+                    </DialogContentText>
+                    <TextField
+                        {...field}
+                        autoFocus
+                        label="New PIN"
+                        value={pin}
+                        onChange={(e) => setPin(e.target.value)}
+                        slotProps={{ htmlInput: { autoComplete: "new-password" } }}
+                    />
+                    <TextField
+                        {...field}
+                        sx={{ mt: 2 }}
+                        label="Repeat the PIN"
+                        value={again}
+                        error={differs}
+                        helperText={differs ? "The two are not the same." : " "}
+                        onChange={(e) => setAgain(e.target.value)}
+                        slotProps={{ htmlInput: { autoComplete: "new-password" } }}
+                    />
+                </DialogContent>
+                <DialogActions>
+                    <Button color="inherit" onClick={onCancel}>
+                        Cancel
+                    </Button>
+                    <Button type="submit" variant="contained" disabled={!pin || pin !== again}>
+                        {changing ? "Change PIN" : "Turn on"}
+                    </Button>
+                </DialogActions>
+            </form>
+        </Dialog>
+    );
+}
+
+/** Only there does the lock screen need help as well. */
+const WINDOWS = navigator.userAgent.includes("Windows");
+
 export function SettingsPage({ section, settings, settingsError, onChange, onToast }: Props) {
-    const [pin, setPin] = useState(settings.pin);
-    const [pinSaved, setPinSaved] = useState(settings.pin);
-    // Switched on but no PIN saved yet: the field is showing, protection
-    // isn't — the backend won't enforce an empty PIN. Saving one finishes it.
-    const [pinPending, setPinPending] = useState(false);
-    const pinOn = settings.pinEnabled || pinPending;
+    const [askingPin, setAskingPin] = useState(false);
 
     // Each toggle mirrors real OS or daemon state, so a failed write reverts
     // rather than leaving the UI claiming a change that didn't happen.
@@ -83,42 +147,23 @@ export function SettingsPage({ section, settings, settingsError, onChange, onToa
         }
     }
 
-    async function savePin() {
-        try {
-            await Backend.SetPIN(pin);
-            setPinSaved(pin);
-            if (!pin) {
-                // The backend turns protection off with the PIN; mirror it.
-                setPinPending(false);
-                onChange({ pin, pinEnabled: false });
-                onToast("PIN cleared — protection is off.");
-                return;
-            }
-            if (pinPending) {
-                await Backend.SetPINEnabled(true);
-                setPinPending(false);
-                onChange({ pin, pinEnabled: true });
-            } else {
-                onChange({ pin });
-            }
-            onToast("PIN saved. Other machines will be asked for it when they connect.");
-        } catch (err) {
-            onToast(`Could not save PIN: ${err}`);
+    async function setLockScreen(on: boolean) {
+        await Backend.SetLockScreen(on);
+        // The service steps aside at sign-in. Without Portal there to take
+        // over, whoever signed in from afar couldn't get back in.
+        if (on && !settings.startOnBoot) {
+            await apply("startOnBoot", true, () => Backend.SetStartOnBoot(true), "start-on-login");
         }
     }
 
-    function togglePin(on: boolean) {
-        if (!on) {
-            setPinPending(false);
-            if (settings.pinEnabled) {
-                apply("pinEnabled", false, () => Backend.SetPINEnabled(false), "PIN protection");
-            }
-            return;
-        }
-        if (pinSaved) {
-            apply("pinEnabled", true, () => Backend.SetPINEnabled(true), "PIN protection");
-        } else {
-            setPinPending(true);
+    async function savePin(pin: string) {
+        try {
+            await Backend.SetPIN(pin);
+            await Backend.SetPINEnabled(true);
+            setAskingPin(false);
+            onChange({ pinEnabled: true });
+        } catch (err) {
+            onToast(`Could not save PIN: ${err}`);
         }
     }
 
@@ -196,42 +241,71 @@ export function SettingsPage({ section, settings, settingsError, onChange, onToa
                     </Typography>
 
                     <ToggleRow
-                        checked={pinOn}
-                        onChange={togglePin}
+                        checked={settings.pinEnabled}
+                        onChange={(on) =>
+                            on
+                                ? setAskingPin(true)
+                                : apply("pinEnabled", false, () => Backend.SetPIN(""), "PIN protection")
+                        }
                         label="Require a PIN to connect to this machine"
                         hint={
-                            pinPending
-                                ? "Enter a PIN and save it to turn this on."
-                                : settings.pinEnabled
-                                  ? "Machines connecting here, to control it or send it files, are asked for this PIN. They don't need it set themselves."
-                                  : "Off — anything on this network can control this machine."
+                            settings.pinEnabled
+                                ? "Machines connecting here, to control it or send it files, are asked for this PIN. They don't need it set themselves."
+                                : "Off — anything on this network can control this machine."
                         }
                     />
 
-                    {pinOn && (
-                        <Stack direction="row" spacing={1} sx={{ alignItems: "center", mt: 1.5 }}>
-                            <TextField
-                                size="small"
-                                type="password"
-                                fullWidth
-                                placeholder="no PIN set"
-                                value={pin}
-                                onChange={(e) => setPin(e.target.value)}
-                                onKeyDown={(e) => {
-                                    if (e.key === "Enter") savePin();
-                                }}
-                                slotProps={{ htmlInput: { autoComplete: "off" } }}
-                            />
-                            <Button variant="outlined" disabled={pin === pinSaved} onClick={savePin}>
-                                Save
-                            </Button>
-                        </Stack>
+                    {settings.pinEnabled && (
+                        <Button
+                            size="small"
+                            variant="outlined"
+                            sx={{ mt: 1, ml: 7 }}
+                            onClick={() => setAskingPin(true)}
+                        >
+                            Change PIN
+                        </Button>
+                    )}
+                    {askingPin && (
+                        <PinDialog
+                            changing={settings.pinEnabled}
+                            onCancel={() => setAskingPin(false)}
+                            onSave={savePin}
+                        />
                     )}
 
                     {!settings.pinEnabled && (
                         <Typography variant="caption" color="warning.main" sx={{ display: "block", mt: 1 }}>
                             Anything that can reach this machine can control it and send it files.
                         </Typography>
+                    )}
+
+                    {settings.lockScreen !== null && (
+                        <ToggleRow
+                            checked={settings.lockScreen}
+                            disabled={!settings.pinEnabled && !settings.lockScreen}
+                            onChange={(v) =>
+                                apply("lockScreen", v, () => setLockScreen(v), "control before sign-in")
+                            }
+                            label={
+                                WINDOWS
+                                    ? "Allow control of sign-in, lock screen and permission prompts"
+                                    : "Allow control before anyone signs in"
+                            }
+                            hint={
+                                !settings.pinEnabled
+                                    ? "Needs a PIN. Set one above first."
+                                    : settings.lockScreen
+                                      ? (WINDOWS
+                                            ? "Machines with the PIN can control this one from startup, unlock it, and answer when Windows asks permission to make changes."
+                                            : "Machines with the PIN can control this one from startup, and sign in on it.") +
+                                        (settings.startOnBoot
+                                            ? ""
+                                            : " Turn on starting at login too, or they lose it after sign-in.")
+                                      : WINDOWS
+                                        ? "Off — those screens only take input from this computer's own keyboard and mouse. Turning this on installs a Windows service, and starts Portal on login."
+                                        : "Off — after a restart, this machine is out of reach until someone signs in. Turning this on adds a system service, and starts Portal on login."
+                            }
+                        />
                     )}
 
                     <Divider sx={{ my: 2 }} />

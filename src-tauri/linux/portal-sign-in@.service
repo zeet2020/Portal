@@ -1,0 +1,44 @@
+# Stands in for Portal while nobody is signed in, so this machine can be
+# controlled as soon as it has started. Off until it is switched on in
+# Settings -> Security. Runs as that user (%i is their number), and works only
+# while they have a PIN set.
+[Unit]
+Description=Portal while nobody is signed in (user %i)
+Wants=network-online.target
+After=network-online.target systemd-logind.service
+
+[Service]
+User=%i
+ExecStart=/usr/bin/portal --stand-in
+Restart=on-failure
+RestartSec=10
+
+# It takes connections from the network. All it needs besides that is to read
+# its settings and make a virtual keyboard and mouse.
+SupplementaryGroups=input
+DevicePolicy=closed
+DeviceAllow=/dev/uinput rw
+ProtectHome=read-only
+ProtectSystem=strict
+PrivateTmp=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+ProtectClock=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

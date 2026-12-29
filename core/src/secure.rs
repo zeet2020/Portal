@@ -80,11 +80,9 @@ impl Identity {
             let broken = |e: &dyn std::fmt::Display| {
                 Error::Other(format!("cannot use this machine's key in {}: {e}", dir.display()))
             };
-            let cert = CertificateDer::from_pem_file(&cert_path).map_err(|e| broken(&e))?;
-            let key = PrivateKeyDer::from_pem_file(&key_path).map_err(|e| broken(&e))?;
-            let identity = Identity::new(cert, key);
-            identity.server_config().map_err(|e| broken(&e))?;
-            return Ok(identity);
+            let cert = fs::read(&cert_path).map_err(|e| broken(&e))?;
+            let key = fs::read(&key_path).map_err(|e| broken(&e))?;
+            return Identity::from_pem(&cert, &key).map_err(|e| broken(&e));
         }
 
         let (cert, key) = generate(name).map_err(|e| Error::Other(format!("generate certificate: {e}")))?;
@@ -93,6 +91,15 @@ impl Identity {
         fs::write(&cert_path, cert.pem())?;
         let der = PrivateKeyDer::try_from(key.serialize_der()).map_err(|e| Error::Other(e.into()))?;
         Ok(Identity::new(cert.der().clone(), der))
+    }
+
+    pub(crate) fn from_pem(cert: &[u8], key: &[u8]) -> Result<Identity, Error> {
+        let broken = |e: &dyn std::fmt::Display| Error::Other(e.to_string());
+        let cert = CertificateDer::from_pem_slice(cert).map_err(|e| broken(&e))?;
+        let key = PrivateKeyDer::from_pem_slice(key).map_err(|e| broken(&e))?;
+        let identity = Identity::new(cert, key);
+        identity.server_config().map_err(|e| broken(&e))?;
+        Ok(identity)
     }
 
     fn new(cert: CertificateDer<'static>, key: PrivateKeyDer<'static>) -> Identity {

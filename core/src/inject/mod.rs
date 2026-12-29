@@ -3,6 +3,8 @@
 #[cfg_attr(target_os = "linux", path = "linux.rs")]
 #[cfg_attr(windows, path = "windows.rs")]
 mod platform;
+#[cfg(windows)]
+pub mod service;
 
 use std::io;
 
@@ -29,6 +31,19 @@ impl Injector {
     /// One that drives this machine for real.
     pub fn native() -> io::Result<Injector> {
         Ok(Injector::new(Box::new(platform::Native::new()?)))
+    }
+
+    /// One that also reaches the lock screen and UAC prompts, where that has
+    /// been set up. Only for sessions that had to give a PIN.
+    #[cfg(windows)]
+    pub fn secure() -> io::Result<Injector> {
+        if service::installed() {
+            match service::connect() {
+                Ok(device) => return Ok(Injector::new(Box::new(platform::WithFallback(Some(device))))),
+                Err(e) => log::warn!("The lock screen and permission prompts are out of reach: {e}"),
+            }
+        }
+        Injector::native()
     }
 
     pub fn new(device: Box<dyn Device>) -> Injector {

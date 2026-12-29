@@ -1,5 +1,5 @@
-//! Injection through SendInput. It can't reach UAC prompts, the secure
-//! desktop, or elevated programs unless Portal is elevated too.
+//! Injection through SendInput. From an ordinary program it can't reach UAC
+//! prompts, the lock screen, or elevated programs: see `service` for that.
 
 use std::io;
 
@@ -74,6 +74,23 @@ impl Device for Native {
                 })
             }
         }
+    }
+}
+
+/// The service's helper for as long as it lasts, then plain input: losing the
+/// lock screen shouldn't end the session.
+pub struct WithFallback(pub Option<Box<dyn Device>>);
+
+impl Device for WithFallback {
+    fn emit(&mut self, event: Event) -> io::Result<()> {
+        if let Some(helper) = &mut self.0 {
+            match helper.emit(event) {
+                Ok(()) => return Ok(()),
+                Err(e) => log::warn!("Lost the lock screen and permission prompts: {e}"),
+            }
+            self.0 = None;
+        }
+        Native.emit(event)
     }
 }
 

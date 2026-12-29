@@ -26,6 +26,8 @@ export type LogEntry = {
 
 export type Settings = {
     startOnBoot: boolean;
+    /** The service for sign-in and, on Windows, the lock screen. Null where this install has none. */
+    lockScreen: boolean | null;
     discoveryEnabled: boolean;
     trayEnabled: boolean;
     keepAwake: boolean;
@@ -35,7 +37,6 @@ export type Settings = {
     /** How this machine connects to others. It answers both. */
     transport: "websocket" | "quic";
     downloadDir: string;
-    pin: string;
     pinEnabled: boolean;
 };
 

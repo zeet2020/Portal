@@ -119,6 +119,7 @@ export function App() {
     const [update, setUpdate] = useState<{ version: string; url: string } | null>(null);
     const [settings, setSettings] = useState<Settings>({
         startOnBoot: false,
+        lockScreen: null,
         discoveryEnabled: true,
         trayEnabled: true,
         keepAwake: true,
@@ -127,7 +128,6 @@ export function App() {
         checkUpdates: true,
         transport: "websocket",
         downloadDir: "",
-        pin: "",
         pinEnabled: false,
     });
     // A machine we tried to reach wants its PIN; the backend holds the attempt

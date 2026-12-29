@@ -5,13 +5,14 @@ use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use if_addrs::IfAddr;
 use mdns_sd::{IfKind, ResolvedService, ServiceDaemon, ServiceEvent, ServiceInfo};
 use tokio::sync::Notify;
 use tokio::task::AbortHandle;
 use tokio::time::{interval, timeout};
 
 use crate::Error;
-use crate::transport::is_lan;
+use crate::transport::{networks, on_lan};
 
 const SERVICE: &str = "_hidportal._tcp.local.";
 
@@ -19,6 +20,8 @@ const TICK: Duration = Duration::from_secs(10);
 /// How long a listed machine goes between checks that it still answers.
 const RECHECK: Duration = Duration::from_secs(60);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(1);
+/// Announcing a machine takes one packet, and it needn't exist.
+const MAX_KNOWN: usize = 200;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Peer {
@@ -126,6 +129,9 @@ async fn watch(
             event = events.recv_async() => match event {
                 Ok(ServiceEvent::ServiceResolved(info)) => {
                     let Some(peer) = peer_from(&info).filter(|p| p.id != self_id) else { continue };
+                    if known.len() >= MAX_KNOWN && !known.contains_key(&info.fullname) {
+                        continue;
+                    }
                     on(Sighting::Found(peer.clone()));
                     let entry = Known { peer, announced: true, listed: true, checked: Instant::now() };
                     known.insert(info.fullname.clone(), entry);
@@ -189,7 +195,7 @@ fn peer_from(info: &ResolvedService) -> Option<Peer> {
         id: text("id", 64),
         name: text("name", 64),
         os: text("os", 16),
-        host: reachable(&addresses)?.to_string(),
+        host: reachable(&addresses, &networks())?.to_string(),
         port: info.port,
     };
     (!peer.id.is_empty() && peer.port != 0).then_some(peer)
@@ -201,31 +207,24 @@ fn clean(value: &str, max: usize) -> String {
 }
 
 /// A machine advertises every address it has, VPN and container adapters
-/// included. Prefer one on a subnet we share, then any IPv4. Public ones are
-/// refused at both ends, a loopback one would lead back here, and IPv6
-/// link-local ones can't be dialled without knowing the interface.
-fn reachable(addresses: &[IpAddr]) -> Option<IpAddr> {
-    let local = if_addrs::get_if_addrs().unwrap_or_default();
-    let shares_subnet = |ip: &IpAddr| {
-        local.iter().filter(|i| !i.is_loopback()).any(|i| match (&i.addr, ip) {
-            (if_addrs::IfAddr::V4(ours), IpAddr::V4(ip)) => {
-                let mask = u32::from(ours.netmask);
-                u32::from(ours.ip) & mask == u32::from(*ip) & mask
-            }
-            _ => false,
-        })
-    };
+/// included. Only one on a network we share will do, IPv4 if there is one. A
+/// loopback one would lead back here, and so may one that is also ours, which
+/// container adapters tend to have. IPv6 link-local ones can't be dialled
+/// without knowing the interface.
+fn reachable(addresses: &[IpAddr], networks: &[IfAddr]) -> Option<IpAddr> {
     let dialable = |ip: &&IpAddr| {
-        is_lan(**ip) && !ip.is_loopback() && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
+        on_lan(**ip, networks)
+            && !ip.is_loopback()
+            && !matches!(ip, IpAddr::V6(ip) if ip.is_unicast_link_local())
     };
-    let mut candidates: Vec<_> = addresses.iter().filter(dialable).collect();
-    candidates.sort_by_key(|ip| (!shares_subnet(ip), ip.is_ipv6(), **ip));
-    candidates.first().map(|ip| **ip)
+    let ours = |ip: &IpAddr| networks.iter().any(|n| n.ip() == *ip);
+    addresses.iter().filter(dialable).min_by_key(|ip| (ours(ip), ip.is_ipv6(), **ip)).copied()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::transport::tests::attached;
 
     #[test]
     fn announcements_are_cleaned() {
@@ -235,11 +234,16 @@ mod tests {
 
     #[test]
     fn addresses_that_lead_nowhere_are_never_picked() {
-        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-        assert_eq!(reachable(&[ip("fe80::1"), ip("127.0.0.1"), ip("::1")]), None);
-        assert_eq!(reachable(&[ip("fe80::1"), ip("fd00::1")]), Some(ip("fd00::1")));
-        assert_eq!(reachable(&[ip("2001:db8::1"), ip("203.0.113.9")]), None);
-        assert_eq!(reachable(&[ip("2001:db8::1"), ip("10.9.8.7"), ip("fd00::1")]), Some(ip("10.9.8.7")));
+        let ours = [attached("192.168.1.9", 24), attached("172.17.0.1", 16), attached("fd00::9", 64)];
+        let pick = |addresses: &[&str]| {
+            let addresses: Vec<IpAddr> = addresses.iter().map(|a| a.parse().unwrap()).collect();
+            reachable(&addresses, &ours).map(|ip| ip.to_string())
+        };
+        assert_eq!(pick(&["fe80::1", "127.0.0.1", "::1"]), None);
+        assert_eq!(pick(&["2001:db8::1", "203.0.113.9", "10.9.8.7"]), None);
+        assert_eq!(pick(&["fe80::1", "fd00::1"]).as_deref(), Some("fd00::1"));
+        assert_eq!(pick(&["fd00::1", "192.168.1.5", "10.9.8.7"]).as_deref(), Some("192.168.1.5"));
+        assert_eq!(pick(&["172.17.0.1", "192.168.1.5"]).as_deref(), Some("192.168.1.5"));
     }
 
     /// A machine that stops answering is unlisted, and comes back on its own.

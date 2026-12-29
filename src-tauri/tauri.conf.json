@@ -37,16 +37,20 @@
       "deb": {
         "files": {
           "/usr/lib/udev/rules.d/99-portal.rules": "linux/99-portal.rules",
-          "/usr/lib/modules-load.d/portal.conf": "linux/modules-load.conf"
+          "/usr/lib/modules-load.d/portal.conf": "linux/modules-load.conf",
+          "/usr/lib/systemd/system/portal-sign-in@.service": "linux/portal-sign-in@.service"
         },
-        "postInstallScript": "linux/postinstall.sh"
+        "postInstallScript": "linux/postinstall.sh",
+        "preRemoveScript": "linux/preremove.sh"
       },
       "rpm": {
         "files": {
           "/usr/lib/udev/rules.d/99-portal.rules": "linux/99-portal.rules",
-          "/usr/lib/modules-load.d/portal.conf": "linux/modules-load.conf"
+          "/usr/lib/modules-load.d/portal.conf": "linux/modules-load.conf",
+          "/usr/lib/systemd/system/portal-sign-in@.service": "linux/portal-sign-in@.service"
         },
-        "postInstallScript": "linux/postinstall.sh"
+        "postInstallScript": "linux/postinstall.sh",
+        "preRemoveScript": "linux/preremove.sh"
       }
     },
     "windows": {

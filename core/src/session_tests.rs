@@ -414,3 +414,104 @@ async fn a_folder_goes_across_in_one_piece() {
         }
     }
 }
+
+/// Someone types the password at the sign-in screen from afar: the session
+/// has to outlast the stand-in's welcome, and nothing new may get in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stand_in_makes_way_without_dropping_its_session() {
+    use crate::sign_in::{Me, stand_in};
+
+    let dir = tempfile::tempdir().unwrap();
+    let real = Identity::load_or_create(dir.path(), "child").unwrap();
+    let write = |name: &str, text: &str| std::fs::write(dir.path().join(name), text).unwrap();
+    write("identity.json", r#"{"id":"abc","name":"child"}"#);
+    for open in [r#"{}"#, r#"{"pin":""}"#, r#"{"pin":"1234","pinEnabled":false}"#] {
+        write("settings.json", open);
+        assert!(Me::read(dir.path()).is_err(), "would stand in without a PIN: {open}");
+    }
+    write("settings.json", r#"{"pin":"1234","discoveryEnabled":false,"transport":"quic"}"#);
+    let me = Me::read(dir.path()).unwrap();
+
+    let typed = Arc::new(Mutex::new(Vec::new()));
+    let input = typed.clone();
+    let (up, port) = tokio::sync::oneshot::channel();
+    let (sign_in, signed_in) = tokio::sync::oneshot::channel::<()>();
+    let input = move || Ok(Injector::new(Box::new(Recorder(input.clone()))));
+    let up = |port| up.send(port).unwrap();
+    let standing_in = tokio::spawn(stand_in(me, Box::new(input), up, async { drop(signed_in.await) }));
+    let port = port.await.unwrap();
+
+    let master = machine("master");
+    let refused = master.jump(Carrier::WebSocket, port, "4321").await;
+    assert!(matches!(refused, Err(Error::WrongPin)), "{refused:?}");
+    let same_machine = move |key: &str| {
+        assert_eq!(key, real.fingerprint);
+        Ok(())
+    };
+    let jump = master.session.connect(Carrier::WebSocket, "127.0.0.1", port, Some(&same_machine), "1234");
+    assert_eq!(jump.await.unwrap(), "child");
+
+    sign_in.send(()).unwrap();
+    eventually("it stops listening", 3, || std::net::TcpStream::connect(("127.0.0.1", port)).is_err()).await;
+    master.press(A_DOWN);
+    eventually("input still arrives", 3, || *typed.lock().unwrap() == [A_DOWN]).await;
+    assert!(!standing_in.is_finished());
+
+    master.session.disconnect().await;
+    timeout(Duration::from_secs(3), standing_in).await.expect("still there").unwrap().unwrap();
+    assert_eq!(*typed.lock().unwrap(), [A_DOWN, A_UP], "key stuck down");
+}
+
+/// Whatever a session or a failed one starts has to end with it. SOAK=1000
+/// makes this a proper soak test, to be watched from outside.
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_leave_nothing_running() {
+    let rounds = std::env::var("SOAK").ok().and_then(|n| n.parse().ok()).unwrap_or(20);
+    let (master, child) = (machine("master"), machine("child"));
+    let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    let before = tasks();
+    for round in 0..rounds {
+        for carrier in BOTH {
+            if round % 100 == 0 {
+                child.session.set_pin("1234"); // takes a second to refuse
+                assert!(master.jump(carrier, child.listener.port, "").await.is_err());
+                child.session.set_pin("");
+                both_idle(&master, &child, 5).await;
+            }
+            master.jump(carrier, child.listener.port, "").await.unwrap();
+            for _ in 0..100 {
+                master.press(Event::Move { dx: 1, dy: 1 });
+                master.press(A_DOWN);
+                master.press(A_UP);
+            }
+            eventually("input arrives", 5, || child.injected().iter().filter(|&&e| e == A_UP).count() == 100)
+                .await;
+            master.session.disconnect().await;
+            both_idle(&master, &child, 5).await;
+            child.fake.injected.lock().unwrap().clear();
+        }
+        if round % 100 == 99 {
+            println!("round {}: {} tasks", round + 1, tasks());
+        }
+    }
+    eventually("everything a session started ends", 15, || tasks() <= before).await;
+}
+
+/// Wrong PINs are checked one a second, so without a limit whoever sends them
+/// faster decides how much memory this takes.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_can_pile_up_connections() {
+    let (master, child) = (machine("master"), machine("child"));
+    let tasks = || tokio::runtime::Handle::current().metrics().num_alive_tasks();
+    let before = tasks();
+    let mut open = Vec::new();
+    for _ in 0..300 {
+        open.push(TcpStream::connect(("127.0.0.1", child.listener.port)).await.unwrap());
+    }
+    sleep(Duration::from_millis(200)).await;
+    let extra = tasks() - before;
+    assert!((1..=64).contains(&extra), "{extra} at once");
+    drop(open);
+    eventually("room again", 5, || tasks() <= before).await;
+    master.jump(Carrier::WebSocket, child.listener.port, "").await.unwrap();
+}

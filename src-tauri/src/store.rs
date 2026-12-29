@@ -111,7 +111,7 @@ pub struct Me {
 }
 
 pub struct Store {
-    dir: PathBuf,
+    pub dir: PathBuf,
     settings: Mutex<Settings>,
     recent: Mutex<Vec<Recent>>,
 }

@@ -10,8 +10,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use portal_core::Error;
 use portal_core::discovery::{Discovery, Peer, Sighting};
+#[cfg(windows)]
+use portal_core::inject::Injector;
 use portal_core::protocol::PROTOCOL_VERSION;
 use portal_core::secure::{Identity, KnownPeers};
+use portal_core::service;
 use portal_core::session::{Host, Session, State};
 use portal_core::transport::{Carrier, Listener, Transfer, Verify, listen};
 use serde::Deserialize;
@@ -105,6 +108,21 @@ impl Host for Hooks {
 
     fn on_transfer(&self, transfer: Transfer) -> Pin<Box<dyn Future<Output = ()> + Send>> {
         Box::pin(self.app().receive(transfer))
+    }
+
+    /// The lock screen only for machines that had to prove the PIN. Without
+    /// one, anything on the network could answer permission prompts here.
+    #[cfg(windows)]
+    fn injector(&self) -> std::io::Result<Injector> {
+        match self.app().store.settings().required_pin() {
+            "" => {
+                if service::installed() {
+                    log::warn!("Without a PIN, the lock screen and permission prompts are out of reach");
+                }
+                Injector::native()
+            }
+            _ => Injector::secure(),
+        }
     }
 }
 
@@ -515,9 +533,11 @@ pub fn get_settings(app: Shared) -> Result<Value, String> {
     let settings = app.store.settings();
     let mut view = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
     view["pinEnabled"] = settings.pin_on().into();
+    view["pin"].take(); // the page has no use for it
     view["downloadDir"] = app.download_dir().display().to_string().into();
     // From the system, which may have been changed behind our back.
     view["startOnBoot"] = app.handle.autolaunch().is_enabled().map_err(|e| e.to_string())?.into();
+    view["lockScreen"] = service::switched_on().into();
     Ok(view)
 }
 
@@ -525,6 +545,7 @@ pub fn get_settings(app: Shared) -> Result<Value, String> {
 #[serde(rename_all = "camelCase")]
 pub enum Switch {
     StartOnBoot,
+    LockScreen,
     DiscoveryEnabled,
     TrayEnabled,
     KeepAwake,
@@ -544,6 +565,7 @@ pub async fn set_switch(app: Shared<'_>, switch: Switch, on: bool) -> Done {
             let login = app.handle.autolaunch();
             return if on { login.enable() } else { login.disable() }.map_err(|e| e.to_string());
         }
+        Switch::LockScreen => return set_lock_screen(&app, on).await,
         Switch::DiscoveryEnabled => {
             app.store.update(|s| s.discovery_enabled = on)?;
             // Off first either way, so asking twice can't start two.
@@ -610,6 +632,20 @@ pub async fn set_switch(app: Shared<'_>, switch: Switch, on: bool) -> Done {
         Switch::CheckUpdates => s.check_updates = on,
         _ => {}
     })
+}
+
+async fn set_lock_screen(app: &App, on: bool) -> Done {
+    if on && app.store.settings().required_pin().is_empty() {
+        return Err("set a PIN first".into());
+    }
+    let dir = app.store.dir.clone();
+    let done = spawn_blocking(move || service::set_installed(on, &dir)).await.map_err(|e| e.to_string())?;
+    done.map_err(|e| e.to_string())?;
+    match on {
+        true => log::warn!("The sign-in service is on: machines with the PIN can use this one from startup"),
+        false => log::info!("The sign-in service is off"),
+    }
+    Ok(())
 }
 
 /// Sets what machines connecting here must know. Clearing it turns protection

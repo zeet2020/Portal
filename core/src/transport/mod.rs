@@ -19,10 +19,12 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
+use if_addrs::IfAddr;
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpSocket, TcpStream};
+use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
@@ -56,7 +58,17 @@ impl std::fmt::Display for Carrier {
 /// what it wants. Without it, a silent peer would hold a socket forever.
 const OPENING_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How many connections may be open here at once, from the first packet to
+/// the end of whatever they came for. One session, a few files and some probes
+/// is normal. Anyone on the network can open more, and each takes memory.
+const MAX_OPEN: usize = 64;
+
 const ALPN: &[u8] = b"portal";
+
+/// How many routers what we send may pass, plus one. Each takes one off and
+/// drops what reaches zero, so nothing gets beyond the local network, not even
+/// by way of a router set to forward Portal's port.
+const ONE_HOP: u32 = 1;
 
 pub(crate) trait Stream: AsyncRead + AsyncWrite + Send + Unpin {}
 impl<T: AsyncRead + AsyncWrite + Send + Unpin> Stream for T {}
@@ -109,7 +121,14 @@ async fn dial_tcp(
     tls: tokio_rustls::rustls::ClientConfig,
     addrs: &[SocketAddr],
 ) -> Result<(Link, String), Error> {
-    let tcp = TcpStream::connect(addrs).await?;
+    let mut tcp = Err(Error::NotLocal);
+    for addr in addrs {
+        tcp = connect(*addr).await.map_err(Error::from);
+        if tcp.is_ok() {
+            break;
+        }
+    }
+    let tcp = tcp?;
     // Input frames are tiny; batching them would be felt as lag.
     tcp.set_nodelay(true)?;
     let peer = tcp.peer_addr()?;
@@ -123,6 +142,15 @@ async fn dial_tcp(
     Ok((Link::new(stream, binding, peer), key))
 }
 
+async fn connect(addr: SocketAddr) -> io::Result<TcpStream> {
+    let socket = if addr.is_ipv4() { TcpSocket::new_v4() } else { TcpSocket::new_v6() }?;
+    match addr {
+        SocketAddr::V4(_) => socket2::SockRef::from(&socket).set_ttl_v4(ONE_HOP)?,
+        SocketAddr::V6(_) => socket2::SockRef::from(&socket).set_unicast_hops_v6(ONE_HOP)?,
+    }
+    socket.connect(addr).await
+}
+
 async fn dial_quic(
     mut tls: tokio_rustls::rustls::ClientConfig,
     addr: SocketAddr,
@@ -132,8 +160,9 @@ async fn dial_quic(
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(quic_transport());
 
-    let any = if addr.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { Ipv6Addr::UNSPECIFIED.into() };
-    let endpoint = quinn::Endpoint::client((any, 0).into())?;
+    let udp = bind(socket2::Type::DGRAM, 0)?;
+    let runtime = Arc::new(quinn::TokioRuntime);
+    let endpoint = quinn::Endpoint::new(quinn::EndpointConfig::default(), None, udp.into(), runtime)?;
     let conn = endpoint
         .connect_with(config, addr, "portal")
         .map_err(|e| Error::Other(e.to_string()))?
@@ -211,9 +240,10 @@ where
     let port = tcp.local_addr()?.port();
 
     let mut tasks = JoinSet::new();
+    let slots = Arc::new(Semaphore::new(MAX_OPEN));
     let quic = match udp.map_err(Error::from).and_then(|udp| listen_quic(tls.clone(), udp)) {
         Ok(endpoint) => {
-            tasks.spawn(accept_quic(endpoint, on.clone()));
+            tasks.spawn(accept_quic(endpoint, slots.clone(), on.clone()));
             true
         }
         Err(e) => {
@@ -221,7 +251,7 @@ where
             false
         }
     };
-    tasks.spawn(accept_tcp(tcp, TlsAcceptor::from(Arc::new(tls)), on));
+    tasks.spawn(accept_tcp(tcp, TlsAcceptor::from(Arc::new(tls)), slots, on));
     Ok(Listener { port, quic, _tasks: tasks })
 }
 
@@ -252,7 +282,9 @@ fn bind(kind: socket2::Type, port: u16) -> io::Result<socket2::Socket> {
         let socket = socket2::Socket::new(socket2::Domain::for_address(addr), kind, None)?;
         if addr.is_ipv6() {
             socket.set_only_v6(false)?; // Windows defaults to v6 only
+            socket.set_unicast_hops_v6(ONE_HOP)?;
         }
+        socket.set_ttl_v4(ONE_HOP)?; // for IPv4 on a shared socket too
         socket.set_nonblocking(true)?;
         socket.bind(&addr.into())?;
         if kind == socket2::Type::STREAM {
@@ -274,11 +306,12 @@ fn listen_quic(
     // The LAN check happens when a connection is accepted. Letting one move
     // to another address afterwards would step around it.
     config.migration(false);
+    config.max_incoming(MAX_OPEN);
     let runtime = Arc::new(quinn::TokioRuntime);
     Ok(quinn::Endpoint::new(quinn::EndpointConfig::default(), Some(config), udp.into(), runtime)?)
 }
 
-async fn accept_tcp<F, Fut>(listener: TcpListener, tls: TlsAcceptor, on: F)
+async fn accept_tcp<F, Fut>(listener: TcpListener, tls: TlsAcceptor, slots: Arc<Semaphore>, on: F)
 where
     F: Fn(Incoming) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -299,7 +332,7 @@ where
             continue;
         }
         let tls = tls.clone();
-        serve(peer, on.clone(), async move {
+        serve(peer, &slots, on.clone(), async move {
             tcp.set_nodelay(true)?;
             let stream = tls.accept(tcp).await?;
             let session = stream.get_ref().1;
@@ -310,7 +343,7 @@ where
     }
 }
 
-async fn accept_quic<F, Fut>(endpoint: quinn::Endpoint, on: F)
+async fn accept_quic<F, Fut>(endpoint: quinn::Endpoint, slots: Arc<Semaphore>, on: F)
 where
     F: Fn(Incoming) -> Fut + Clone + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -322,7 +355,7 @@ where
             incoming.ignore();
             continue;
         }
-        serve(peer, on.clone(), async move {
+        serve(peer, &slots, on.clone(), async move {
             let conn = incoming.await.map_err(quic_error)?;
             let binding = quic_binding(&conn)?;
             let (send, recv) = conn.accept_bi().await.map_err(quic_error)?;
@@ -332,13 +365,21 @@ where
 }
 
 /// Finishes opening one connection off the accept loop, finds out what it
-/// wants, and hands it on.
-fn serve<F, Fut>(peer: SocketAddr, on: F, open: impl Future<Output = Result<Link, Error>> + Send + 'static)
-where
+/// wants, and hands it on. Hangs up on it if there are too many.
+fn serve<F, Fut>(
+    peer: SocketAddr,
+    slots: &Arc<Semaphore>,
+    on: F,
+    open: impl Future<Output = Result<Link, Error>> + Send + 'static,
+) where
     F: Fn(Incoming) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
+    let Ok(slot) = slots.clone().try_acquire_owned() else {
+        return log::debug!("Dropped connection from {peer}: {MAX_OPEN} are open already");
+    };
     tokio::spawn(async move {
+        let _slot = slot;
         match timeout(OPENING_TIMEOUT, async { http::route(open.await?).await }).await {
             Ok(Ok(Some(incoming))) => on(incoming).await,
             Ok(Ok(None)) => {}
@@ -349,36 +390,100 @@ where
     });
 }
 
-/// Whether an address is on the local network: loopback, private, or
-/// link-local. An IPv4 caller on a dual-stack socket shows up v6-mapped.
+/// Whether an address is on the local network: this machine, or one on a
+/// network it is attached to itself.
 pub(crate) fn is_lan(ip: IpAddr) -> bool {
+    on_lan(ip, &networks())
+}
+
+/// The networks this machine is attached to. Not VPNs that lead to a single
+/// far end, and none at all if the system won't say.
+pub(crate) fn networks() -> Vec<IfAddr> {
+    let interfaces = if_addrs::get_if_addrs().unwrap_or_default();
+    interfaces.into_iter().filter(|i| !i.is_p2p()).map(|i| i.addr).collect()
+}
+
+/// A private address isn't enough: a VPN or an office router leads to other
+/// networks that use those as well. An IPv4 caller on a dual-stack socket
+/// shows up v6-mapped.
+pub(crate) fn on_lan(ip: IpAddr, networks: &[IfAddr]) -> bool {
     match ip.to_canonical() {
-        IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
+        IpAddr::V4(ip) => {
+            let attached = |n: &IfAddr| match n {
+                IfAddr::V4(n) => {
+                    u32::from(n.ip) & u32::from(n.netmask) == u32::from(ip) & u32::from(n.netmask)
+                }
+                IfAddr::V6(_) => false,
+            };
+            ip.is_loopback() || (ip.is_private() || ip.is_link_local()) && networks.iter().any(attached)
+        }
+        IpAddr::V6(ip) => {
+            let attached = |n: &IfAddr| match n {
+                IfAddr::V6(n) => {
+                    u128::from(n.ip) & u128::from(n.netmask) == u128::from(ip) & u128::from(n.netmask)
+                }
+                IfAddr::V4(_) => false,
+            };
+            // Link-local ones can't come from anywhere else.
+            ip.is_loopback()
+                || ip.is_unicast_link_local()
+                || ip.is_unique_local() && networks.iter().any(attached)
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
     fn only_lan_addresses_pass() {
-        for ip in [
-            "127.0.0.1",
-            "10.1.2.3",
-            "172.16.0.1",
-            "192.168.1.5",
-            "169.254.1.1",
-            "::1",
-            "fe80::1",
-            "fd00::1",
-            "::ffff:192.168.1.5",
-        ] {
-            assert!(is_lan(ip.parse().unwrap()), "{ip} refused");
+        let attached = [attached("192.168.1.9", 24), attached("10.8.0.2", 32), attached("fd00::9", 64)];
+        let passes = |ip: &str| on_lan(ip.parse().unwrap(), &attached);
+        for ip in ["127.0.0.1", "192.168.1.5", "::1", "fe80::1", "fd00::1", "::ffff:192.168.1.5"] {
+            assert!(passes(ip), "{ip} refused");
         }
         for ip in ["8.8.8.8", "172.32.0.1", "100.64.0.1", "2001:4860::1", "::ffff:8.8.8.8", "0.0.0.0"] {
-            assert!(!is_lan(ip.parse().unwrap()), "{ip} let in");
+            assert!(!passes(ip), "{ip} let in");
+        }
+        // Private, but on some other network.
+        for ip in ["192.168.2.5", "10.8.0.1", "172.16.0.1", "169.254.1.1", "fd00:1::1", "::ffff:10.1.2.3"] {
+            assert!(!passes(ip), "{ip} let in");
+        }
+        assert!(!on_lan("192.168.1.5".parse().unwrap(), &[]), "let in without knowing the networks");
+    }
+
+    pub(crate) fn attached(ip: &str, prefixlen: u8) -> IfAddr {
+        match ip.parse().unwrap() {
+            IpAddr::V4(ip) => {
+                let netmask = u32::MAX.checked_shl(32 - u32::from(prefixlen)).unwrap_or(0).into();
+                IfAddr::V4(if_addrs::Ifv4Addr { ip, netmask, prefixlen, broadcast: None })
+            }
+            IpAddr::V6(ip) => {
+                let netmask = u128::MAX.checked_shl(128 - u32::from(prefixlen)).unwrap_or(0).into();
+                IfAddr::V6(if_addrs::Ifv6Addr { ip, netmask, prefixlen, broadcast: None })
+            }
+        }
+    }
+
+    /// Checked at both ends of a connection, on IPv4 and IPv6: an accepted
+    /// one has to take the limit over from the listener.
+    #[tokio::test]
+    async fn nothing_sent_can_pass_a_router() {
+        let (listener, udp) = bind_pair().unwrap();
+        let listener = TcpListener::from_std(listener.into()).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        for ip in ["127.0.0.1", "::1"] {
+            let v6 = ip.contains(':');
+            let hops = |socket: socket2::SockRef| match v6 {
+                true => socket.unicast_hops_v6().unwrap(),
+                false => socket.ttl_v4().unwrap(),
+            };
+            let ours = connect(SocketAddr::new(ip.parse().unwrap(), port)).await.unwrap();
+            let (theirs, _) = listener.accept().await.unwrap();
+            assert_eq!(hops(socket2::SockRef::from(&ours)), 1, "dialled {ip}");
+            assert_eq!(hops(socket2::SockRef::from(&theirs)), 1, "accepted {ip}");
+            assert_eq!(hops(socket2::SockRef::from(udp.as_ref().unwrap())), 1, "QUIC {ip}");
         }
     }
 

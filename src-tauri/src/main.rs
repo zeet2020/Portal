@@ -21,6 +21,12 @@ use crate::app::App;
 use crate::store::Store;
 
 fn main() {
+    // The same program is also the service for when nobody is signed in and,
+    // on Windows, for the lock screen.
+    if let Some(code) = portal_core::service::role() {
+        std::process::exit(code);
+    }
+
     let built = tauri::Builder::default()
         // First, so a second launch goes no further than raising the window of
         // the one already running. Two would fight over the keyboard.

@@ -10,6 +10,12 @@ pub mod keymap;
 pub mod protocol;
 pub mod secure;
 pub mod session;
+#[cfg(windows)]
+pub use inject::service;
+#[cfg(target_os = "linux")]
+#[path = "service_linux.rs"]
+pub mod service;
+mod sign_in;
 pub mod transport;
 pub mod xfer;
 

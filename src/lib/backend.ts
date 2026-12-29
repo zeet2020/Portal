@@ -38,6 +38,7 @@ export const Backend = {
     SetClipboardSync: setSwitch("clipboardSync"),
     SetDiscoveryEnabled: setSwitch("discoveryEnabled"),
     SetKeepAwake: setSwitch("keepAwake"),
+    SetLockScreen: setSwitch("lockScreen"),
     SetPIN: (pin: string) => invoke<void>("set_pin", { pin }),
     SetPINEnabled: setSwitch("pinEnabled"),
     SetStartOnBoot: setSwitch("startOnBoot"),

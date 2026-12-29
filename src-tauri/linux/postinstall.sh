@@ -10,6 +10,12 @@ if command -v udevadm >/dev/null 2>&1; then
   udevadm trigger --subsystem-match=input --subsystem-match=misc 2>/dev/null || true
 fi
 
+# The service for before sign-in, where somebody has it on.
+if [ -d /run/systemd/system ]; then
+  systemctl daemon-reload 2>/dev/null || true
+  systemctl try-restart 'portal-sign-in@*.service' 2>/dev/null || true
+fi
+
 user="${SUDO_USER:-}"
 if [ -n "$user" ] && [ "$user" != root ] && id "$user" >/dev/null 2>&1; then
   if ! id -nG "$user" | tr ' ' '\n' | grep -qx input; then
