@@ -3009,7 +3009,7 @@ dependencies = [
 
 [[package]]
 name = "portal"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "arboard",
  "chrono",
@@ -3031,7 +3031,7 @@ dependencies = [
 
 [[package]]
 name = "portal-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "evdev",
  "futures-util",
