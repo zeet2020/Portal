@@ -28,8 +28,8 @@ General turns it off.
 
 ## Build
 
-Needs Rust and Node 22. On Linux, also `libwebkit2gtk-4.1-dev` and
-`libgtk-3-dev`.
+Needs Rust and Node 22. On Linux, also `libwebkit2gtk-4.1-dev`,
+`libgtk-3-dev` and `libayatana-appindicator3-dev`.
 
 ```sh
 npm install
