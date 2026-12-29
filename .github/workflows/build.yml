@@ -97,6 +97,8 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: dist/**/*
+          # v0.2.2-nightly.1 and the like. Portal tells nobody to update to these.
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           body: |
             The files are unsigned. Windows SmartScreen will warn on first run: choose **More info → Run anyway**.
