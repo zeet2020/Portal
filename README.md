@@ -7,6 +7,8 @@ Windows.
 
 **Double-tap Right Ctrl** to come back.
 
+![Portal listing the machines it found](docs/screenshot.png)
+
 ## Install
 
 Download from [Releases](https://github.com/zeet2020/Portal/releases) and
