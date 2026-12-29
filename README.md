@@ -1,8 +1,9 @@
 # Portal
 
-Share one keyboard and mouse between computers on your network. Pick a machine
-and **Jump to** it. The clipboard is shared while connected, and files and
-folders can be sent at any time. For Linux and Windows.
+Share one keyboard and mouse between computers on your local network. No
+account, no server. Pick a machine and **Jump to** it. The clipboard is shared
+while connected, and files and folders can be sent at any time. For Linux and
+Windows.
 
 **Double-tap Right Ctrl** to come back.
 
@@ -16,9 +17,12 @@ Windows support is new and little tested.
 
 ## Security
 
-Connections are encrypted and accepted only from the local network. **Set a PIN
-in Settings → Security: without one, anything on your network can control the
-machine.**
+Portal connects only within the local network, and everything is encrypted. **Set
+a PIN in Settings → Security: without one, anything on your network can control
+the machine.**
+
+Only the daily check for a new version goes online, to GitHub. Settings →
+General turns it off.
 
 ## Build
 

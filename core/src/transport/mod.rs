@@ -82,17 +82,22 @@ pub type Verify = dyn Fn(&str) -> Result<(), Error> + Send + Sync;
 
 // ---- Connecting ----
 
-/// Opens a link and checks the peer's key before anything is sent on it.
+/// Opens a link and checks the peer's key before anything is sent on it. Only
+/// to the local network, the same rule incoming connections are held to.
 pub(crate) async fn dial(
     carrier: Carrier,
     host: &str,
     port: u16,
     verify: Option<&Verify>,
 ) -> Result<Link, Error> {
+    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port)).await?.collect();
+    addrs.retain(|addr| is_lan(addr.ip()));
+    let first = *addrs.first().ok_or(Error::NotLocal)?;
+
     let tls = secure::client_config().map_err(tls_error)?;
     let (link, key) = match carrier {
-        Carrier::WebSocket => dial_tcp(tls, host, port).await?,
-        Carrier::Quic => dial_quic(tls, host, port).await?,
+        Carrier::WebSocket => dial_tcp(tls, &addrs).await?,
+        Carrier::Quic => dial_quic(tls, first).await?,
     };
     if let Some(verify) = verify {
         verify(&key)?;
@@ -102,10 +107,9 @@ pub(crate) async fn dial(
 
 async fn dial_tcp(
     tls: tokio_rustls::rustls::ClientConfig,
-    host: &str,
-    port: u16,
+    addrs: &[SocketAddr],
 ) -> Result<(Link, String), Error> {
-    let tcp = TcpStream::connect((host, port)).await?;
+    let tcp = TcpStream::connect(addrs).await?;
     // Input frames are tiny; batching them would be felt as lag.
     tcp.set_nodelay(true)?;
     let peer = tcp.peer_addr()?;
@@ -121,16 +125,13 @@ async fn dial_tcp(
 
 async fn dial_quic(
     mut tls: tokio_rustls::rustls::ClientConfig,
-    host: &str,
-    port: u16,
+    addr: SocketAddr,
 ) -> Result<(Link, String), Error> {
     tls.alpn_protocols = vec![ALPN.to_vec()];
     let crypto = QuicClientConfig::try_from(tls).map_err(|e| Error::Other(e.to_string()))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(quic_transport());
 
-    let mut addrs = tokio::net::lookup_host((host, port)).await?;
-    let addr = addrs.next().ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no address"))?;
     let any = if addr.is_ipv4() { IpAddr::V4(Ipv4Addr::UNSPECIFIED) } else { Ipv6Addr::UNSPECIFIED.into() };
     let endpoint = quinn::Endpoint::client((any, 0).into())?;
     let conn = endpoint
@@ -355,6 +356,14 @@ mod tests {
         }
         for ip in ["8.8.8.8", "172.32.0.1", "100.64.0.1", "2001:4860::1", "::ffff:8.8.8.8", "0.0.0.0"] {
             assert!(!is_lan(ip.parse().unwrap()), "{ip} let in");
+        }
+    }
+
+    #[tokio::test]
+    async fn addresses_off_the_network_are_never_dialled() {
+        for carrier in [Carrier::WebSocket, Carrier::Quic] {
+            let refused = dial(carrier, "8.8.8.8", 443, None).await.err();
+            assert!(matches!(refused, Some(Error::NotLocal)), "{refused:?}");
         }
     }
 

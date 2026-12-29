@@ -16,6 +16,8 @@ pub enum Error {
     WrongPin,
     #[error("the other machine did not prove the PIN: refusing in case it is an impostor")]
     Unproven,
+    #[error("not on the local network")]
+    NotLocal,
     #[error("timed out")]
     Timeout,
     /// The far end said no, in words meant for a person.

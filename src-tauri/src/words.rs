@@ -46,6 +46,9 @@ fn peer(who: &str, carrier: Carrier, err: &Error) -> Option<String> {
                 "{who} refused this machine: wrong or missing PIN. Enter the PIN set on {who} when asked."
             ));
         }
+        Error::NotLocal => {
+            return Some(format!("{who} isn't on your local network. Portal only connects within it."));
+        }
         Error::Timeout => ErrorKind::TimedOut,
         Error::Io(e) if e.to_string().contains("failed to lookup address") => {
             return Some(format!("“{who}” isn't a name this machine can resolve."));
