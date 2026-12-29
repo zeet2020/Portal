@@ -1,0 +1,416 @@
+//! Whole sessions and file sends between two machines on loopback, over both
+//! carriers. The network and encryption are real; the hardware is not.
+
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
+
+use super::*;
+use crate::capture::Shared;
+use crate::protocol::Button;
+use crate::secure::{Identity, KnownPeers};
+use crate::transport::{self, Listener, Offer};
+use crate::xfer::{self, Folder};
+
+const BOTH: [Carrier; 2] = [Carrier::WebSocket, Carrier::Quic];
+const A_DOWN: Event = Event::Key { hid: 4, down: true };
+const A_UP: Event = Event::Key { hid: 4, down: false };
+
+/// (name, contents)
+type File = (String, Vec<u8>);
+
+#[derive(Default)]
+struct Fake {
+    states: Mutex<Vec<(State, String)>>,
+    clipboard: Mutex<Vec<String>>,
+    injected: Arc<Mutex<Vec<Event>>>,
+    /// The fake keyboard: what the current grab reads from.
+    keyboard: Mutex<Arc<Shared>>,
+    grabbed: Arc<AtomicBool>,
+    files: Arc<Mutex<Vec<File>>>,
+    refuse: AtomicBool,
+}
+
+struct Ungrab(Arc<AtomicBool>);
+impl Drop for Ungrab {
+    fn drop(&mut self) {
+        self.0.store(false, SeqCst);
+    }
+}
+
+struct Recorder(Arc<Mutex<Vec<Event>>>);
+impl inject::Device for Recorder {
+    fn emit(&mut self, event: Event) -> std::io::Result<()> {
+        self.0.lock().unwrap().push(event);
+        Ok(())
+    }
+}
+
+impl Host for Fake {
+    fn on_state(&self, state: State, peer: &str) {
+        self.states.lock().unwrap().push((state, peer.into()));
+    }
+    fn on_problem(&self, _: String) {}
+    fn on_clipboard(&self, text: String) {
+        self.clipboard.lock().unwrap().push(text);
+    }
+    fn on_transfer(&self, mut transfer: Transfer) -> Pin<Box<dyn Future<Output = ()> + Send>> {
+        let (refuse, files) = (self.refuse.load(SeqCst), self.files.clone());
+        Box::pin(async move {
+            if refuse {
+                return transfer.finish(Err("declined on the other machine")).await;
+            }
+            let mut data = Vec::new();
+            let read = transfer.accept().await.unwrap().read_to_end(&mut data).await;
+            if read.is_ok() {
+                files.lock().unwrap().push((transfer.name.clone(), data));
+            }
+            transfer.finish(read.map(drop).map_err(|_| "cut short")).await;
+        })
+    }
+    fn grab(&self) -> Result<Capture, Error> {
+        let shared = Arc::<Shared>::default();
+        *self.keyboard.lock().unwrap() = shared.clone();
+        self.grabbed.store(true, SeqCst);
+        Ok(Capture::new(shared, Ungrab(self.grabbed.clone())))
+    }
+    fn injector(&self) -> std::io::Result<Injector> {
+        Ok(Injector::new(Box::new(Recorder(self.injected.clone()))))
+    }
+}
+
+struct Machine {
+    session: Arc<Session>,
+    fake: Arc<Fake>,
+    listener: Listener,
+    _dir: tempfile::TempDir,
+}
+
+fn machine(name: &str) -> Machine {
+    let dir = tempfile::tempdir().unwrap();
+    let identity = Identity::load_or_create(dir.path(), name).unwrap();
+    let fake = Arc::new(Fake::default());
+    let session = Session::new(name, fake.clone());
+    session.set_keep_awake(false);
+    let serving = session.clone();
+    let listener = transport::listen(&identity, move |incoming| serving.clone().serve(incoming)).unwrap();
+    assert!(listener.quic);
+    Machine { session, fake, listener, _dir: dir }
+}
+
+impl Machine {
+    async fn jump(&self, carrier: Carrier, port: u16, pin: &str) -> Result<String, Error> {
+        self.session.connect(carrier, "127.0.0.1", port, None, pin).await
+    }
+    fn press(&self, event: Event) {
+        self.fake.keyboard.lock().unwrap().push(event);
+    }
+    fn grabbed(&self) -> bool {
+        self.fake.grabbed.load(SeqCst)
+    }
+    fn injected(&self) -> Vec<Event> {
+        self.fake.injected.lock().unwrap().clone()
+    }
+}
+
+async fn eventually(what: &str, within: u64, check: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !check() {
+        assert!(start.elapsed() < Duration::from_secs(within), "never happened: {what}");
+        sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn both_idle(a: &Machine, b: &Machine, within: u64) {
+    eventually("both idle", within, || a.session.state() == State::Idle && b.session.state() == State::Idle)
+        .await;
+    assert!(!a.grabbed(), "keyboard still grabbed after the session");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_ends_cleanly_every_way_it_can_and_starts_again() {
+    for carrier in BOTH {
+        let (master, child) = (machine("master"), machine("child"));
+        for way in ["master", "child", "hotkey"] {
+            child.fake.injected.lock().unwrap().clear();
+            master.jump(carrier, child.listener.port, "").await.unwrap();
+            assert!(master.grabbed());
+
+            let sent = [
+                Event::Move { dx: 5, dy: -3 },
+                Event::Button { button: Button::Left, down: true },
+                Event::Button { button: Button::Left, down: false },
+                A_DOWN, // left held on purpose
+            ];
+            sent.iter().for_each(|&e| master.press(e));
+            eventually("input arrives", 3, || child.injected() == sent).await;
+
+            master.session.send_clipboard("from master".into()).await.unwrap();
+            child.session.send_clipboard("from child".into()).await.unwrap();
+            eventually("clipboards cross", 3, || {
+                child.fake.clipboard.lock().unwrap().contains(&"from master".into())
+                    && master.fake.clipboard.lock().unwrap().contains(&"from child".into())
+            })
+            .await;
+
+            match way {
+                "master" => master.session.disconnect().await,
+                "child" => child.session.disconnect().await,
+                _ => {
+                    for down in [true, false, true, false] {
+                        master.press(Event::Key { hid: crate::keymap::RIGHT_CTRL, down });
+                    }
+                }
+            }
+            both_idle(&master, &child, 3).await;
+            assert_eq!(child.injected().last(), Some(&A_UP), "{carrier}, ended by {way}: key stuck down");
+        }
+        let thrice =
+            |state, name: &str| vec![[(state, name.to_string()), (State::Idle, String::new())]; 3].concat();
+        assert_eq!(*master.fake.states.lock().unwrap(), thrice(State::Controlling, "child"));
+        assert_eq!(*child.fake.states.lock().unwrap(), thrice(State::BeingControlled, "master"));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_pin_decides_who_gets_in() {
+    for carrier in BOTH {
+        let (master, child) = (machine("master"), machine("child"));
+        child.session.set_pin("1234");
+        for wrong in ["", "4321"] {
+            let start = Instant::now();
+            let refused = master.jump(carrier, child.listener.port, wrong).await;
+            assert!(matches!(refused, Err(Error::WrongPin)), "{carrier} {wrong:?}: {refused:?}");
+            assert!(start.elapsed() >= WRONG_PIN_DELAY, "guessing is free");
+        }
+        both_idle(&master, &child, 3).await;
+        assert!(child.fake.states.lock().unwrap().is_empty(), "a refused caller was announced");
+
+        master.jump(carrier, child.listener.port, "1234").await.unwrap();
+        master.session.disconnect().await;
+        both_idle(&master, &child, 3).await;
+
+        // Something that accepts anyone, but can't prove the PIN back.
+        child.session.set_pin("");
+        let unproven = master.jump(carrier, child.listener.port, "1234").await;
+        assert!(matches!(unproven, Err(Error::Unproven)), "{unproven:?}");
+        assert!(!master.grabbed());
+        assert!(child.injected().is_empty());
+        both_idle(&master, &child, 3).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn parallel_guesses_queue_up() {
+    let child = machine("child");
+    child.session.set_pin("1234");
+    let start = Instant::now();
+    let guesses: Vec<_> = (0..3)
+        .map(|_| {
+            let port = child.listener.port;
+            tokio::spawn(async move {
+                let offer = Offer { name: "f", size: 1, folder: None };
+                transport::send(Carrier::WebSocket, "127.0.0.1", port, None, "0000", offer, &b"x"[..]).await
+            })
+        })
+        .collect();
+    for guess in guesses {
+        assert!(matches!(guess.await.unwrap(), Err(Error::WrongPin)));
+    }
+    assert!(start.elapsed() >= 3 * WRONG_PIN_DELAY, "guesses ran side by side: {:?}", start.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_session_at_a_time() {
+    for carrier in BOTH {
+        let (master, child, other) = (machine("master"), machine("child"), machine("other"));
+        master.jump(carrier, child.listener.port, "").await.unwrap();
+        let refused = other.jump(carrier, child.listener.port, "").await;
+        assert!(matches!(&refused, Err(Error::Refused(why)) if why == "busy"), "{refused:?}");
+        // Nor may the machine being driven jump on somewhere itself.
+        assert!(child.jump(carrier, other.listener.port, "").await.is_err());
+        assert_eq!(master.session.state(), State::Controlling);
+        master.session.disconnect().await;
+        both_idle(&master, &child, 3).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_caller_cannot_hold_the_slot() {
+    for carrier in BOTH {
+        let (master, child) = (machine("master"), machine("child"));
+        let _silent = Conn::dial(carrier, "127.0.0.1", child.listener.port, None).await.unwrap();
+        eventually("slot claimed", 1, || child.session.state() == State::BeingControlled).await;
+        eventually("slot freed", 5, || child.session.state() == State::Idle).await;
+        master.jump(carrier, child.listener.port, "").await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_key_is_refused_before_anything_is_sent() {
+    for carrier in BOTH {
+        let (master, real, impostor) = (machine("master"), machine("child"), machine("child"));
+        let dir = tempfile::tempdir().unwrap();
+        let known = Arc::new(KnownPeers::load(dir.path()).unwrap());
+        let verify = move |key: &str| known.verify("child-id", key);
+        let connect = |port| master.session.connect(carrier, "127.0.0.1", port, Some(&verify), "1234");
+        real.session.set_pin("1234");
+        impostor.session.set_pin("1234");
+        connect(real.listener.port).await.unwrap();
+        master.session.disconnect().await;
+        both_idle(&master, &real, 3).await;
+        let refused = connect(impostor.listener.port).await;
+        assert!(matches!(refused, Err(Error::KeyChanged { .. })), "{refused:?}");
+        assert!(impostor.fake.states.lock().unwrap().is_empty());
+        connect(real.listener.port).await.unwrap();
+    }
+}
+
+/// Relays to `port` until `dead` is set, then swallows everything while
+/// keeping its sockets open: a pulled cable, as both ends see it.
+async fn cable(carrier: Carrier, port: u16) -> (u16, Arc<AtomicBool>) {
+    let dead = Arc::new(AtomicBool::new(false));
+    let cut = dead.clone();
+    let target = SocketAddr::from(([127, 0, 0, 1], port));
+    if carrier == Carrier::Quic {
+        let near = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let far = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let port = near.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let (mut a, mut b, mut client) = ([0; 2048], [0; 2048], target);
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = near.recv_from(&mut a) => {
+                        client = from;
+                        if !cut.load(SeqCst) { let _ = far.send_to(&a[..n], target).await; }
+                    }
+                    Ok((n, _)) = far.recv_from(&mut b) => {
+                        if !cut.load(SeqCst) { let _ = near.send_to(&b[..n], client).await; }
+                    }
+                }
+            }
+        });
+        return (port, dead);
+    }
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (near, _) = listener.accept().await.unwrap();
+        let far = TcpStream::connect(target).await.unwrap();
+        let ((a, b), (c, d)) = (near.into_split(), far.into_split());
+        for (mut from, mut to) in [(a, d), (c, b)] {
+            let cut = cut.clone();
+            tokio::spawn(async move {
+                let mut buf = [0; 4096];
+                while let Ok(n @ 1..) = from.read(&mut buf).await {
+                    if cut.load(SeqCst) {
+                        std::future::pending::<()>().await;
+                    }
+                    let _ = to.write_all(&buf[..n]).await;
+                }
+            });
+        }
+    });
+    (port, dead)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pulled_cable_frees_both_ends() {
+    for carrier in BOTH {
+        let (master, child) = (machine("master"), machine("child"));
+        let (port, dead) = cable(carrier, child.listener.port).await;
+        master.jump(carrier, port, "").await.unwrap();
+        master.press(A_DOWN);
+        eventually("key arrives", 3, || child.injected() == [A_DOWN]).await;
+        dead.store(true, SeqCst);
+        both_idle(&master, &child, 8).await;
+        assert_eq!(child.injected(), [A_DOWN, A_UP]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_hotkey_works_on_a_stalled_link() {
+    for carrier in BOTH {
+        let (master, child) = (machine("master"), machine("child"));
+        let (port, dead) = cable(carrier, child.listener.port).await;
+        master.jump(carrier, port, "").await.unwrap();
+        dead.store(true, SeqCst);
+        for i in 0..200_000 {
+            master.press(Event::Key { hid: 4, down: i % 2 == 0 });
+        }
+        sleep(Duration::from_millis(200)).await;
+        for (hid, down) in [(0xE0, true), (0xE2, true), (0x29, true)] {
+            master.press(Event::Key { hid, down });
+        }
+        let start = Instant::now();
+        eventually("keyboard back", 1, || !master.grabbed()).await;
+        assert!(start.elapsed() < Duration::from_millis(500), "took {:?}", start.elapsed());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn files_arrive_whole_or_not_at_all() {
+    for carrier in BOTH {
+        let child = machine("child");
+        let port = child.listener.port;
+        let send = |pin: &'static str, name: &'static str, size: usize, data: Vec<u8>| async move {
+            let offer = Offer { name, size: size as u64, folder: None };
+            transport::send(carrier, "127.0.0.1", port, None, pin, offer, &data[..]).await
+        };
+        let files = || std::mem::take(&mut *child.fake.files.lock().unwrap());
+        let big: Vec<u8> = (0..5_000_000u32).map(|i| (i % 251) as u8).collect();
+
+        send("", "big.bin", big.len(), big.clone()).await.unwrap();
+        send("", "empty\r\nX-Evil: 1", 0, vec![]).await.unwrap();
+        assert_eq!(files(), [("big.bin".into(), big.clone()), ("empty__X-Evil: 1".into(), vec![])]);
+
+        let short = send("", "short", big.len() + 1, big.clone()).await;
+        assert!(short.is_err());
+        assert!(files().is_empty(), "a truncated file passed for a whole one");
+
+        child.fake.refuse.store(true, SeqCst);
+        let refused = send("", "no", big.len(), big.clone()).await;
+        assert!(
+            matches!(&refused, Err(Error::Refused(why)) if why == "declined on the other machine"),
+            "{refused:?}"
+        );
+        child.fake.refuse.store(false, SeqCst);
+
+        // We expect a PIN and the receiver can't prove it: nothing is sent.
+        let unproven = send("1234", "secret", 3, b"abc".to_vec()).await;
+        assert!(matches!(unproven, Err(Error::Unproven)), "{unproven:?}");
+        child.session.set_pin("1234");
+        assert!(matches!(send("", "a", 3, b"abc".to_vec()).await, Err(Error::WrongPin)));
+        assert!(matches!(send("9", "a", 3, b"abc".to_vec()).await, Err(Error::WrongPin)));
+        assert!(files().is_empty());
+        send("1234", "a", 3, b"abc".to_vec()).await.unwrap();
+        assert_eq!(files(), [("a".into(), b"abc".to_vec())]);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_folder_goes_across_in_one_piece() {
+    let (from, to) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    std::fs::create_dir(from.path().join("sub")).unwrap();
+    for i in 0..200 {
+        std::fs::write(from.path().join(format!("sub/{i}")), i.to_string().repeat(i)).unwrap();
+    }
+    let folder = Folder::scan(from.path()).unwrap();
+    let mut packed = Vec::new();
+    folder.pack(&mut packed).await.unwrap();
+    for carrier in BOTH {
+        let child = machine("child");
+        let offer = Offer { name: "stuff", size: folder.size, folder: Some(200) };
+        transport::send(carrier, "127.0.0.1", child.listener.port, None, "", offer, &packed[..])
+            .await
+            .unwrap();
+        let (name, received) = child.fake.files.lock().unwrap().pop().unwrap();
+        let landed = xfer::land_folder(to.path(), &name, &received[..], xfer::MAX_BYTES).await.unwrap();
+        for i in 0..200 {
+            let text = std::fs::read_to_string(landed.join(format!("sub/{i}"))).unwrap();
+            assert_eq!(text, i.to_string().repeat(i));
+        }
+    }
+}

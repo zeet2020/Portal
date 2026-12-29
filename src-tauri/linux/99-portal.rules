@@ -1,0 +1,6 @@
+# Portal reads and grabs the real keyboard and mouse (/dev/input/event*) to
+# control another machine, and creates virtual ones (/dev/uinput) to be
+# controlled. Both are root-only by default. This opens them to the "input"
+# group, so Portal can run as an ordinary user who belongs to it.
+KERNEL=="uinput", MODE="0660", GROUP="input", OPTIONS+="static_node=uinput"
+KERNEL=="event*", SUBSYSTEM=="input", MODE="0660", GROUP="input"

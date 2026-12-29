@@ -1,0 +1,6 @@
+{
+  "identifier": "default",
+  "description": "The window listens for events; everything else goes through Portal's own commands",
+  "windows": ["main"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

@@ -1,0 +1,503 @@
+//! The one session this machine can be in at a time: controlling another
+//! machine, or being controlled by one.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::mem::{Discriminant, discriminant};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::time::{sleep, timeout};
+
+use crate::Error;
+use crate::awake;
+use crate::capture::{self, Capture};
+use crate::inject::{self, Injector};
+use crate::protocol::{Control, Event, MAX_CLIPBOARD_BYTES, PROTOCOL_VERSION};
+use crate::secure::{self, Binding};
+use crate::transport::{Carrier, Conn, Frame, Incoming, Reader, Transfer, Verify};
+
+/// Budget for reaching a machine and getting its answer.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long an incoming connection may hold the session slot without
+/// introducing itself. Otherwise anyone could lock everyone else out.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
+/// The cost of a wrong PIN.
+const WRONG_PIN_DELAY: Duration = Duration::from_secs(1);
+/// How long the controlling machine has to let go once asked.
+const RELEASE_GRACE: Duration = Duration::from_secs(2);
+const INJECT_ERROR_INTERVAL: Duration = Duration::from_secs(5);
+
+const VERSION_MISMATCH: &str = "protocol version mismatch";
+const WRONG_PIN: &str = "wrong or missing PIN";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum State {
+    Idle,
+    Controlling,
+    BeingControlled,
+}
+
+impl fmt::Display for State {
+    /// The names the UI knows them by.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            State::Idle => "idle",
+            State::Controlling => "controlling",
+            State::BeingControlled => "being_controlled",
+        })
+    }
+}
+
+/// What a session needs from the application around it. Called from async
+/// tasks, so none of these may block.
+pub trait Host: Send + Sync + 'static {
+    /// `peer` is the other machine's name, "" when idle.
+    fn on_state(&self, state: State, peer: &str);
+    /// Something the user should see. The session copes on its own.
+    fn on_problem(&self, message: String);
+    fn on_clipboard(&self, text: String);
+    /// A file whose sender has already passed the PIN check.
+    fn on_transfer(&self, transfer: Transfer) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+
+    // The hardware. Overridden in tests, which must not grab a real keyboard.
+    fn grab(&self) -> Result<Capture, Error> {
+        capture::grab()
+    }
+    fn injector(&self) -> std::io::Result<Injector> {
+        Injector::native()
+    }
+}
+
+pub struct Session {
+    name: String,
+    host: Arc<dyn Host>,
+    inner: Mutex<Inner>,
+    /// Held across the delay after a wrong PIN, so parallel guesses queue up
+    /// behind it: one per second in total, not per connection.
+    ///
+    /// ponytail: that lets one machine spamming guesses delay everyone. Make
+    /// it per source address if that ever happens.
+    pin_check: tokio::sync::Mutex<()>,
+}
+
+struct Inner {
+    state: State,
+    conn: Option<Arc<Conn>>,
+    /// Whether the host was told about the current state. The slot is claimed
+    /// quietly during a handshake, and a failed one has nothing to report.
+    announced: bool,
+    pin: String,
+    keep_awake: bool,
+}
+
+/// The claimed session slot. Dropping it returns to idle, whatever happened.
+struct Slot(Arc<Session>);
+
+impl Slot {
+    fn announce(&self, state: State, peer: &str) {
+        self.0.inner.lock().unwrap().announced = true;
+        self.0.host.on_state(state, peer);
+    }
+
+    /// Makes the connection reachable from `disconnect`.
+    fn publish(&self, conn: &Arc<Conn>) {
+        self.0.inner.lock().unwrap().conn = Some(conn.clone());
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut inner = self.0.inner.lock().unwrap();
+        inner.state = State::Idle;
+        inner.conn = None;
+        if std::mem::take(&mut inner.announced) {
+            drop(inner);
+            self.0.host.on_state(State::Idle, "");
+        }
+    }
+}
+
+impl Session {
+    pub fn new(name: impl Into<String>, host: Arc<dyn Host>) -> Arc<Session> {
+        let inner =
+            Inner { state: State::Idle, conn: None, announced: false, pin: String::new(), keep_awake: true };
+        Arc::new(Session { name: name.into(), host, inner: Mutex::new(inner), pin_check: Default::default() })
+    }
+
+    /// What incoming connections must prove, "" for nothing. Outgoing ones
+    /// present the target's PIN instead.
+    pub fn set_pin(&self, pin: impl Into<String>) {
+        self.inner.lock().unwrap().pin = pin.into();
+    }
+
+    /// Takes effect on the next session.
+    pub fn set_keep_awake(&self, on: bool) {
+        self.inner.lock().unwrap().keep_awake = on;
+    }
+
+    pub fn state(&self) -> State {
+        self.inner.lock().unwrap().state
+    }
+
+    fn pin(&self) -> String {
+        self.inner.lock().unwrap().pin.clone()
+    }
+
+    fn claim(self: &Arc<Self>, state: State) -> Result<Slot, State> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.state != State::Idle {
+            return Err(inner.state);
+        }
+        inner.state = state;
+        Ok(Slot(self.clone()))
+    }
+
+    /// Ends whatever session is active.
+    pub async fn disconnect(&self) {
+        let (state, conn) = {
+            let inner = self.inner.lock().unwrap();
+            (inner.state, inner.conn.clone())
+        };
+        let Some(conn) = conn else { return };
+        conn.set_reason("Disconnect pressed on this machine");
+        if state == State::BeingControlled {
+            // The other machine holds its own keyboard grabbed and has to be
+            // told to let go. Hang up on it if it won't.
+            if conn.send_control(&Control::ControlRelease).await.is_ok() {
+                tokio::spawn(async move {
+                    sleep(RELEASE_GRACE).await;
+                    conn.close().await;
+                });
+                return;
+            }
+        }
+        conn.close().await;
+    }
+
+    /// Ends the session and waits briefly for it to unwind, so quitting can't
+    /// leave a key held down.
+    pub async fn shutdown(&self) {
+        self.disconnect().await;
+        let idle = async {
+            while self.state() != State::Idle {
+                sleep(Duration::from_millis(20)).await;
+            }
+        };
+        // Longer than `disconnect` gives the other side before hanging up on it.
+        let _ = timeout(RELEASE_GRACE + Duration::from_millis(500), idle).await;
+    }
+
+    /// Sends this machine's clipboard to the other one. Nothing when idle.
+    pub async fn send_clipboard(&self, text: String) -> Result<(), String> {
+        let conn = {
+            let inner = self.inner.lock().unwrap();
+            inner.conn.clone().filter(|_| inner.announced)
+        };
+        match conn {
+            Some(conn) if text.len() <= MAX_CLIPBOARD_BYTES => {
+                conn.send_control(&Control::Clipboard { text }).await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn receive_clipboard(&self, text: String) {
+        if text.len() <= MAX_CLIPBOARD_BYTES {
+            self.host.on_clipboard(text);
+        }
+    }
+
+    async fn check_pin(&self, binding: &Binding, proof: &str) -> bool {
+        let pin = self.pin();
+        if pin.is_empty() {
+            return true;
+        }
+        let _one_at_a_time = self.pin_check.lock().await;
+        let ok = secure::verify_auth_proof(&pin, binding, proof);
+        if !ok {
+            sleep(WRONG_PIN_DELAY).await;
+        }
+        ok
+    }
+
+    /// Keeps the machine awake until dropped. Never finishes. Runs beside the
+    /// session instead of before it, so a slow desktop can't hold up input.
+    async fn stay_awake(&self, why: String) -> String {
+        let keep_awake = self.inner.lock().unwrap().keep_awake;
+        let _awake = match keep_awake {
+            true => awake::inhibit(&why)
+                .await
+                .inspect_err(|e| self.host.on_problem(format!("Could not keep this machine awake: {e}")))
+                .ok(),
+            false => None,
+        };
+        std::future::pending().await
+    }
+
+    /// Handles everything the listener hands out.
+    pub async fn serve(self: Arc<Self>, incoming: Incoming) {
+        match incoming {
+            Incoming::Session(conn, reader) => self.be_controlled(conn, reader).await,
+            // Files run beside sessions and never touch the slot, but the
+            // same PIN guards both.
+            Incoming::Transfer(mut transfer) => {
+                if !self.check_pin(&transfer.binding, &transfer.auth).await {
+                    log::warn!("Refused a file from {}: {WRONG_PIN}", transfer.peer.ip().to_canonical());
+                    return transfer.finish(Err(WRONG_PIN)).await;
+                }
+                let pin = self.pin();
+                if !pin.is_empty() {
+                    let proof = secure::responder_proof(&pin, &transfer.binding);
+                    if transfer.prove(&proof).await.is_err() {
+                        return;
+                    }
+                }
+                self.host.on_transfer(transfer).await;
+            }
+        }
+    }
+
+    // ---- Being controlled ----
+
+    async fn be_controlled(self: Arc<Self>, conn: Arc<Conn>, mut reader: Reader) {
+        let refuse = async |reason: &str| {
+            let _ = conn.send_control(&Control::Error { reason: reason.into() }).await;
+            conn.set_reason(reason);
+            conn.close().await;
+        };
+        // Claimed before the handshake, so a local jump can't start in the
+        // middle of it and leave this machine capturing and injecting at once.
+        let slot = match self.claim(State::BeingControlled) {
+            Ok(slot) => slot,
+            Err(state) => {
+                log::warn!("Refused {}: this machine is already {state}", conn.peer);
+                return refuse("busy").await;
+            }
+        };
+        slot.publish(&conn);
+
+        let greeted = timeout(HELLO_TIMEOUT, async {
+            let (version, master, auth) = loop {
+                if let Some(Control::Hello { version, master_name, auth }) = next_control(&mut reader).await?
+                {
+                    break (version, master_name, auth);
+                }
+            };
+            if version != PROTOCOL_VERSION {
+                log::error!(
+                    "Refused {master:?} at {}: it speaks protocol v{version}, this machine \
+                     v{PROTOCOL_VERSION} — update Portal on the older one",
+                    conn.peer
+                );
+                refuse(VERSION_MISMATCH).await;
+                return Err(VERSION_MISMATCH.into());
+            }
+            if !self.check_pin(&conn.binding, &auth).await {
+                self.host.on_problem(format!("Rejected {master:?} at {}: {WRONG_PIN}", conn.peer));
+                refuse(WRONG_PIN).await;
+                return Err(WRONG_PIN.into());
+            }
+            Ok::<_, String>(master)
+        })
+        .await;
+        let master = match greeted {
+            Ok(Ok(master)) => master,
+            failed => {
+                let why = match failed {
+                    Ok(Err(why)) => why,
+                    _ => format!("no handshake within {HELLO_TIMEOUT:?}"),
+                };
+                log::warn!("Connection with {} closed before the session started: {why}", conn.peer);
+                return;
+            }
+        };
+
+        // Only now: a stranger must not be able to make devices appear.
+        let mut injector = match self.host.injector() {
+            Ok(injector) => injector,
+            Err(e) => {
+                self.host.on_problem(format!("Could not create virtual input devices: {e}"));
+                return refuse("injector unavailable").await;
+            }
+        };
+        if let Some(warning) = inject::warnings() {
+            self.host.on_problem(warning.into());
+        }
+        let pin = self.pin();
+        let auth = if pin.is_empty() { String::new() } else { secure::responder_proof(&pin, &conn.binding) };
+        let ack = Control::HelloAck { version: PROTOCOL_VERSION, child_name: self.name.clone(), auth };
+        if conn.send_control(&ack).await.is_err() {
+            return;
+        }
+        let started = Instant::now();
+        slot.announce(State::BeingControlled, &master);
+
+        let mut reported: HashMap<Discriminant<Event>, Instant> = HashMap::new();
+        let replay = async {
+            loop {
+                match reader.next().await {
+                    Ok(Frame::Binary(frame)) => {
+                        let Some(event) = Event::decode(&frame) else { continue };
+                        if let Err(e) = injector.apply(event) {
+                            // Input arrives by the thousand; say so once in a while.
+                            let last = reported.get(&discriminant(&event));
+                            if last.is_none_or(|t| t.elapsed() > INJECT_ERROR_INTERVAL) {
+                                reported.insert(discriminant(&event), Instant::now());
+                                self.host
+                                    .on_problem(format!("Could not apply {} from remote: {e}", kind(event)));
+                            }
+                        }
+                    }
+                    Ok(Frame::Text(text)) => {
+                        if let Ok(Control::Clipboard { text }) = serde_json::from_str(&text) {
+                            self.receive_clipboard(text);
+                        }
+                    }
+                    Err(why) => return why,
+                }
+            }
+        };
+        let why = tokio::select! {
+            why = replay => why,
+            why = self.stay_awake(format!("being controlled by {master}")) => why,
+        };
+        drop(injector); // releases anything still held, before anything else
+        log_end(&master, &conn, started, &why);
+    }
+
+    // ---- Controlling ----
+
+    /// Takes control of a machine. Returns its name once the session is up,
+    /// or why it isn't; the session then runs until either side ends it, the connection dies,
+    /// or the release hotkey is pressed.
+    ///
+    /// `pin` is the target's, "" if it hasn't asked for one. With a PIN, the
+    /// target must prove it back before it gets a single keystroke.
+    pub async fn connect(
+        self: &Arc<Self>,
+        carrier: Carrier,
+        host: &str,
+        port: u16,
+        verify: Option<&Verify>,
+        pin: &str,
+    ) -> Result<String, Error> {
+        let slot = self
+            .claim(State::Controlling)
+            .map_err(|state| Error::Other(format!("cannot connect while {state}")))?;
+        let deadline = tokio::time::Instant::now() + CONNECT_TIMEOUT;
+        let start = Instant::now();
+
+        let dialled = tokio::time::timeout_at(deadline, Conn::dial(carrier, host, port, verify)).await;
+        let (conn, mut reader) = dialled.map_err(|_| Error::Timeout)??;
+        log::debug!("Connected to {} over {carrier} in {:?}", conn.peer, start.elapsed());
+        slot.publish(&conn);
+
+        let greeting = tokio::time::timeout_at(deadline, self.greet(&conn, &mut reader, pin)).await;
+        let ready = greeting.unwrap_or(Err(Error::Timeout)).and_then(|child| Ok((child, self.host.grab()?)));
+        let (child, capture) = match ready {
+            Ok(ready) => ready,
+            Err(e) => {
+                conn.close().await;
+                return Err(e);
+            }
+        };
+
+        slot.announce(State::Controlling, &child);
+        tokio::spawn(self.clone().control(slot, conn, reader, capture, child.clone()));
+        Ok(child)
+    }
+
+    /// Introduces this machine; returns the other one's name.
+    async fn greet(&self, conn: &Conn, reader: &mut Reader, pin: &str) -> Result<String, Error> {
+        let auth = if pin.is_empty() { String::new() } else { secure::auth_proof(pin, &conn.binding) };
+        let hello = Control::Hello { version: PROTOCOL_VERSION, master_name: self.name.clone(), auth };
+        conn.send_control(&hello).await.map_err(Error::Other)?;
+        loop {
+            match next_control(reader).await.map_err(Error::Other)? {
+                Some(Control::HelloAck { child_name, auth, .. }) => {
+                    if !pin.is_empty() && !secure::verify_responder_proof(pin, &conn.binding, &auth) {
+                        return Err(Error::Unproven);
+                    }
+                    return Ok(child_name);
+                }
+                Some(Control::Error { reason }) if reason == WRONG_PIN => return Err(Error::WrongPin),
+                Some(Control::Error { reason }) => return Err(Error::Refused(reason)),
+                _ => {}
+            }
+        }
+    }
+
+    async fn control(
+        self: Arc<Self>,
+        slot: Slot,
+        conn: Arc<Conn>,
+        mut reader: Reader,
+        capture: Capture,
+        child: String,
+    ) {
+        let started = Instant::now();
+        let forward = async {
+            loop {
+                if let Err(e) = conn.send_input(capture.next().await).await {
+                    return format!("could not send input: {e}");
+                }
+            }
+        };
+        let listen = async {
+            loop {
+                match next_control(&mut reader).await {
+                    Ok(Some(Control::ControlRelease)) => {
+                        return "Disconnect pressed on the other machine".into();
+                    }
+                    Ok(Some(Control::Clipboard { text })) => self.receive_clipboard(text),
+                    Ok(_) => {}
+                    Err(why) => return why,
+                }
+            }
+        };
+        let why: String = tokio::select! {
+            biased;
+            _ = capture.escaped() => "release hotkey pressed".into(),
+            why = listen => why,
+            why = forward => why,
+            why = self.stay_awake(format!("controlling {child}")) => why,
+        };
+        // The keyboard first: nothing may stand between a dead session and
+        // the user getting it back.
+        drop(capture);
+        drop(slot);
+        conn.set_reason(why);
+        log_end(&child, &conn, started, &conn.end_reason());
+        conn.close().await;
+    }
+}
+
+/// The next frame, if it's a control message this version knows.
+async fn next_control(reader: &mut Reader) -> Result<Option<Control>, String> {
+    Ok(match reader.next().await? {
+        Frame::Text(text) => serde_json::from_str(&text).ok(),
+        Frame::Binary(_) => None,
+    })
+}
+
+/// The one line anyone looking into a dropped session goes looking for.
+fn log_end(peer: &str, conn: &Conn, started: Instant, why: &str) {
+    let lasted = Duration::from_secs(started.elapsed().as_secs());
+    log::info!("Session with {peer} ({}) ended after {lasted:?}: {why}", conn.peer);
+}
+
+fn kind(event: Event) -> &'static str {
+    match event {
+        Event::Move { .. } => "mouse movement",
+        Event::Button { .. } => "a mouse button",
+        Event::Scroll { .. } => "scrolling",
+        Event::Key { .. } => "a key",
+    }
+}
+
+#[cfg(test)]
+#[path = "session_tests.rs"]
+mod tests;

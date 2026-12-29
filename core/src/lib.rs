@@ -1,0 +1,16 @@
+//! Everything Portal does that isn't user interface: the wire protocol, the
+//! encrypted transports, discovery, and capturing/injecting input.
+
+pub mod awake;
+pub mod capture;
+pub mod discovery;
+mod error;
+pub mod inject;
+pub mod keymap;
+pub mod protocol;
+pub mod secure;
+pub mod session;
+pub mod transport;
+pub mod xfer;
+
+pub use error::Error;
