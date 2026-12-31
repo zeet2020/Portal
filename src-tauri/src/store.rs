@@ -212,13 +212,8 @@ fn read<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>, String
 }
 
 fn write(path: &Path, value: &(impl Serialize + ?Sized)) -> Result<(), String> {
-    // To a temporary name first, so a crash or full disk half-way can't leave
-    // a damaged file: the settings hold the PIN.
-    let temporary = path.with_extension("json.tmp");
     let data = serde_json::to_vec_pretty(value).map_err(|e| e.to_string())?;
-    write_private(&temporary, &data)
-        .and_then(|()| fs::rename(&temporary, path))
-        .map_err(|e| format!("could not save {}: {e}", path.display()))
+    write_private(path, &data).map_err(|e| format!("could not save {}: {e}", path.display()))
 }
 
 fn sysname() -> Option<String> {

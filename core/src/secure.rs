@@ -163,12 +163,20 @@ pub fn random_id() -> String {
 }
 
 /// Writes a file only this user can read.
+///
+/// To a temporary name first, so a crash or full disk half-way can't leave a
+/// damaged file: these hold the PIN and whom to trust.
 pub fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    let temporary = path.with_added_extension("tmp");
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(data)
+    let mut file = options.open(&temporary)?;
+    file.write_all(data)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(&temporary, path)
 }
 
 // ---- TLS client side ----
@@ -306,6 +314,18 @@ mod tests {
             let mode = fs::metadata(dir.path().join("key.pem")).unwrap().permissions().mode();
             assert_eq!(mode & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn a_failed_save_leaves_the_old_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let known = KnownPeers::load(dir.path()).unwrap();
+        known.verify("id", "aaaa").unwrap();
+        // Something in the way of the new file, as a full disk would be.
+        fs::create_dir(dir.path().join("known_peers.json.tmp")).unwrap();
+        assert!(known.forget("id").is_err());
+        let after = KnownPeers::load(dir.path()).unwrap();
+        assert!(matches!(after.verify("id", "bbbb"), Err(Error::KeyChanged { .. })), "forgot whom it trusts");
     }
 
     #[test]
