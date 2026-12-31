@@ -386,7 +386,10 @@ fn serve<F, Fut>(
         match timeout(OPENING_TIMEOUT, async { http::route(open.await?).await }).await {
             Ok(Ok(Some(incoming))) => on(incoming).await,
             Ok(Ok(None)) => {}
-            // Port scans and liveness probes land here too, hence debug.
+            // Hung up without a word. Every other Portal does that once a
+            // minute, to see whether this one is still there.
+            Ok(Err(Error::Io(e))) if e.kind() == io::ErrorKind::UnexpectedEof => {}
+            // Port scans land here too, hence debug.
             Ok(Err(e)) => log::debug!("Connection from {peer} went nowhere: {e}"),
             Err(_) => log::debug!("Connection from {peer} said nothing in time"),
         }
