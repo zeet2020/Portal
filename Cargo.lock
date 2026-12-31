@@ -3108,7 +3108,7 @@ dependencies = [
 
 [[package]]
 name = "portal"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "arboard",
  "gethostname",
@@ -3131,7 +3131,7 @@ dependencies = [
 
 [[package]]
 name = "portal-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "evdev",
  "fuser",
