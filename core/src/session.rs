@@ -25,8 +25,8 @@ use crate::transport::{Carrier, Conn, Frame, Incoming, Reader, Transfer, Verify,
 
 /// Budget for reaching a machine and getting its answer.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long an incoming connection may hold the session slot without
-/// introducing itself. Otherwise anyone could lock everyone else out.
+/// How long an incoming connection may take to introduce itself and prove the
+/// PIN. There is only room for so many of them.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 /// How many wrong PINs are just typos, how long the wait is after the last of
 /// them, and what it can double up to. That's under 300 tries a day.
@@ -437,17 +437,6 @@ impl Session {
             conn.set_reason(reason);
             conn.close().await;
         };
-        // Claimed before the handshake, so a local jump can't start in the
-        // middle of it and leave this machine capturing and injecting at once.
-        let slot = match self.claim(State::BeingControlled) {
-            Ok(slot) => slot,
-            Err(state) => {
-                log::warn!("Refused {}: this machine is already {state}", conn.peer);
-                return refuse(BUSY).await;
-            }
-        };
-        slot.publish(&conn);
-
         let greeted = timeout(HELLO_TIMEOUT, async {
             let (version, master, auth) = loop {
                 if let Some(Control::Hello { version, master_name, auth }) = next_control(&mut reader).await?
@@ -496,7 +485,16 @@ impl Session {
             }
         };
 
-        // Only now: a stranger must not be able to make devices appear.
+        // Only now: a stranger must not be able to keep others out, by taking
+        // the slot and never proving the PIN, or to make devices appear.
+        let slot = match self.claim(State::BeingControlled) {
+            Ok(slot) => slot,
+            Err(state) => {
+                log::warn!("Refused {}: this machine is already {state}", conn.peer);
+                return refuse(BUSY).await;
+            }
+        };
+        slot.publish(&conn);
         let mut injector = match self.host.injector() {
             Ok(injector) => Some(injector),
             Err(e) => {

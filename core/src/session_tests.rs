@@ -336,13 +336,32 @@ async fn one_session_at_a_time() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_silent_caller_cannot_hold_the_slot() {
+async fn a_caller_without_the_pin_cannot_keep_others_out() {
     for carrier in BOTH {
-        let (master, child) = (machine("master"), machine("child"));
-        let _silent = Conn::dial(carrier, "127.0.0.1", child.listener.port, None).await.unwrap();
-        eventually("slot claimed", 1, || child.session.state() == State::BeingControlled).await;
-        eventually("slot freed", 5, || child.session.state() == State::Idle).await;
-        master.jump(carrier, child.listener.port, "").await.unwrap();
+        let (master, child, other) = (machine("master"), machine("child"), machine("other"));
+        child.session.set_pin("1234");
+        // One says nothing, the other stops when it has to prove the PIN.
+        let dial = || Conn::dial(carrier, "127.0.0.1", child.listener.port, None);
+        let (_silent, mut unanswered) = dial().await.unwrap();
+        let (conn, mut reader) = dial().await.unwrap();
+        let (_, auth) = secure::open("1234", &conn.binding).unwrap();
+        let hello = Control::Hello { version: PROTOCOL_VERSION, master_name: "stranger".into(), auth };
+        conn.send_control(&hello).await.unwrap();
+        let answer = next_control(&mut reader).await.unwrap();
+        assert!(matches!(answer, Some(Control::PinAnswer { .. })), "{answer:?}");
+        assert_eq!(child.session.state(), State::Idle);
+
+        // Nobody is held up by those two, in either direction.
+        child.jump(carrier, other.listener.port, "").await.unwrap();
+        child.session.disconnect().await;
+        both_idle(&child, &other, 1).await;
+        master.jump(carrier, child.listener.port, "1234").await.unwrap();
+
+        // They are hung up on in the end, and the session doesn't notice.
+        for reader in [&mut unanswered, &mut reader] {
+            timeout(Duration::from_secs(5), reader.next()).await.expect("still connected").err().unwrap();
+        }
+        assert_eq!(child.session.state(), State::BeingControlled);
     }
 }
 
