@@ -28,6 +28,11 @@ fn main() {
     }
 
     let built = tauri::Builder::default()
+        // Windows stops calling a program's keyboard hook while one of its own
+        // windows is in front, if it also asks for raw keyboard input. Tauri's
+        // window library does by default. Jumping from the window then sent
+        // the mouse but no keys, not even the ones that end the session.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         // First, so a second launch goes no further than raising the window of
         // the one already running. Two would fight over the keyboard.
         .plugin(tauri_plugin_single_instance::init(|app, _, _| tray::show_window(app)))
