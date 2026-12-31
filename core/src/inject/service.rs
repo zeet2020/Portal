@@ -21,11 +21,12 @@
 
 use std::ffi::{OsStr, OsString, c_void};
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
@@ -50,7 +51,7 @@ use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 use super::platform::Native;
 use super::{Device, Injector};
 use crate::protocol::Event;
-use crate::sign_in::{Me, stand_in};
+use crate::sign_in::{Me, portal_port, stand_in};
 
 const NAME: &str = "PortalInput";
 const PIPE: &str = r"\\.\pipe\portal-input";
@@ -521,8 +522,10 @@ impl log::Log for Log {
 /// A stand-in that is running.
 struct StandIn {
     process: OwnedHandle,
-    /// Closed to tell it that somebody signed in.
-    wanted: Option<io::PipeWriter>,
+    /// Gets a line once somebody signed in, and whenever that changes: the
+    /// port Portal is on, or 0. The stand-in can't read that for itself.
+    news: io::PipeWriter,
+    told: Option<u16>,
     /// Takes the stand-in with it when this service goes, however it goes.
     _job: OwnedHandle,
 }
@@ -539,7 +542,10 @@ fn mind_sign_in(dir: &Path) {
         match &mut running {
             Some(it) => {
                 if !nobody {
-                    it.wanted = None;
+                    let port = portal_port(dir).unwrap_or(0);
+                    if it.told != Some(port) && writeln!(it.news, "{port}").is_ok() {
+                        it.told = Some(port);
+                    }
                 }
                 // SAFETY: the handle is open for as long as `it` is.
                 if unsafe { WaitForSingleObject(HANDLE(it.process.as_raw_handle()), 0) } == WAIT_OBJECT_0 {
@@ -595,7 +601,7 @@ fn nobody_signed_in() -> io::Result<bool> {
 /// without even the few that has, and unable to start programs.
 fn start_stand_in(dir: &Path) -> io::Result<StandIn> {
     let me = serde_json::to_string(&Me::read(dir)?)?;
-    let (input, mut wanted) = io::pipe()?;
+    let (input, mut news) = io::pipe()?;
     let log = open_log()?;
     let (account, authority) = (w!("LocalService"), w!("NT AUTHORITY"));
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
@@ -637,8 +643,8 @@ fn start_stand_in(dir: &Path) -> io::Result<StandIn> {
     };
     drop(input);
     // Not until now, and it does nothing before it has this.
-    writeln!(wanted, "{me}")?;
-    Ok(StandIn { process, wanted: Some(wanted), _job: job })
+    writeln!(news, "{me}")?;
+    Ok(StandIn { process, news, told: None, _job: job })
 }
 
 /// The stand-in itself.
@@ -648,10 +654,16 @@ fn be_stand_in() -> io::Result<()> {
     io::stdin().read_line(&mut me)?;
     let me = serde_json::from_str(&me)?;
     let (somebody, signed_in) = tokio::sync::oneshot::channel::<()>();
+    let port = Arc::new(AtomicU16::new(0));
+    let news = port.clone();
     std::thread::spawn(move || {
-        let _ = io::copy(&mut io::stdin(), &mut io::sink()); // ends when the service closes it
-        drop(somebody);
+        let mut somebody = Some(somebody);
+        for line in io::stdin().lock().lines().map_while(Result::ok) {
+            news.store(line.parse().unwrap_or(0), Ordering::Relaxed);
+            drop(somebody.take());
+        }
     });
+    let portal = move || Some(port.load(Ordering::Relaxed)).filter(|&port| port != 0);
     let input = || {
         let first = Renewed { helper: Some(connect()?), tried: Instant::now() };
         Ok(Injector::new(Box::new(first)))
@@ -662,7 +674,7 @@ fn be_stand_in() -> io::Result<()> {
         log::info!("Somebody signed in: the rest is up to Portal");
     };
     tokio::runtime::Runtime::new()?
-        .block_on(stand_in(me, Box::new(input), up, over))
+        .block_on(stand_in(me, Box::new(input), Box::new(portal), up, over))
         .map_err(io::Error::other)
 }
 

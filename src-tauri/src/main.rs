@@ -56,6 +56,7 @@ fn main() {
             app::select_files,
             app::self_info,
             app::send_files,
+            app::session_state,
             app::set_pin,
             app::set_switch,
             app::set_transport,

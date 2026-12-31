@@ -16,7 +16,7 @@ use tokio::time::sleep;
 use zbus::{Connection, OwnedObjectPath, proxy};
 
 use crate::inject::Injector;
-use crate::sign_in::{Me, stand_in};
+use crate::sign_in::{Me, portal_port, stand_in};
 
 const UNIT: &str = "/usr/lib/systemd/system/portal-sign-in@.service";
 /// By its full path: this one is run as root.
@@ -130,7 +130,9 @@ async fn mind_sign_in(dir: &Path) -> Result<(), crate::Error> {
         match Me::read(dir) {
             Ok(me) => {
                 let up = |port| log::info!("Nobody is signed in: standing in for Portal on port {port}");
-                stand_in(me, Box::new(Injector::native), up, somebody).await?;
+                let dir = dir.to_path_buf();
+                let portal = Box::new(move || portal_port(&dir));
+                stand_in(me, Box::new(Injector::native), portal, up, somebody).await?;
             }
             // Nobody is there to change that until they sign in.
             Err(e) => {

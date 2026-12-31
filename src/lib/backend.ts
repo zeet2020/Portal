@@ -7,6 +7,7 @@ import type { LogEntry, Peer, RecentPeer, Settings } from "../types";
 
 export type AboutInfo = { version: string; protocol: number; fingerprint: string };
 type SelfInfo = { name: string; host: string; port: number };
+type SessionState = { state: string; peerName: string };
 type UpdateInfo = { available: boolean; version: string; url: string };
 
 const setSwitch = (name: string) => (on: boolean) => invoke<void>("set_switch", { switch: name, on });
@@ -33,6 +34,7 @@ export const Backend = {
     SelectFolders: () => invoke<string[]>("select_files", { folders: true }),
     Self: () => invoke<SelfInfo>("self_info"),
     SendFiles: (target: string, paths: string[]) => invoke<void>("send_files", { target, paths }),
+    SessionState: () => invoke<SessionState>("session_state"),
     SetAutoAcceptFiles: setSwitch("autoAcceptFiles"),
     SetCheckUpdates: setSwitch("checkUpdates"),
     SetClipboardSync: setSwitch("clipboardSync"),

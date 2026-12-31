@@ -48,6 +48,7 @@ pub struct Reader {
     stream: Option<SplitStream<Ws>>,
 }
 
+#[derive(Clone)]
 pub enum Frame {
     Text(Utf8Bytes),
     Binary(Bytes),
@@ -115,6 +116,15 @@ impl Conn {
 
     pub async fn send_input(&self, event: Event) -> Result<(), String> {
         self.send(Message::binary(event.encode())).await
+    }
+
+    /// Sends on what came in on another connection.
+    pub async fn pass_on(&self, frame: Frame) -> Result<(), String> {
+        self.send(match frame {
+            Frame::Text(text) => Message::Text(text),
+            Frame::Binary(data) => Message::Binary(data),
+        })
+        .await
     }
 
     async fn send(&self, message: Message) -> Result<(), String> {

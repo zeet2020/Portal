@@ -206,6 +206,9 @@ impl App {
             if listener.quic { "WebSocket and QUIC" } else { "WebSocket only" },
             app.fingerprint
         );
+        if let Err(e) = portal_core::leave_port(&dir, listener.port) {
+            log::warn!("A session started before signing in will not show up here: {e}");
+        }
         let _ = app.listener.set(listener);
         log::debug!(
             "Settings: connecting over {}, PIN required {}, discovery {}, clipboard sharing {}, keep awake {}, \
@@ -459,6 +462,13 @@ pub fn about(app: Shared) -> Value {
 #[tauri::command]
 pub fn self_info(app: Shared) -> Value {
     json!({ "name": app.name, "host": local_address(), "port": app.port() })
+}
+
+/// For a window that opens in the middle of a session.
+#[tauri::command]
+pub fn session_state(app: Shared) -> Value {
+    let (state, peer) = app.current.lock().unwrap().clone();
+    json!({ "state": state.to_string(), "peerName": peer })
 }
 
 #[tauri::command]

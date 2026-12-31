@@ -252,6 +252,14 @@ export function App() {
     // Prime everything; events cover changes from here on.
     useEffect(() => {
         (async () => {
+            // A session can be older than this window.
+            try {
+                const current = await Backend.SessionState();
+                setState(current.state);
+                setPeerName(current.peerName);
+            } catch (err) {
+                console.error("SessionState failed:", err);
+            }
             try {
                 setSelf(await Backend.Self());
             } catch (err) {

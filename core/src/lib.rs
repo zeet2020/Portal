@@ -21,3 +21,4 @@ pub mod transport;
 pub mod xfer;
 
 pub use error::Error;
+pub use sign_in::leave_port;

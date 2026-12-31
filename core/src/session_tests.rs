@@ -693,7 +693,8 @@ async fn a_stand_in_makes_way_without_dropping_its_session() {
     let (sign_in, signed_in) = tokio::sync::oneshot::channel::<()>();
     let input = move || Ok(Injector::new(Box::new(Recorder(input.clone()))));
     let up = |port| up.send(port).unwrap();
-    let standing_in = tokio::spawn(stand_in(me, Box::new(input), up, async { drop(signed_in.await) }));
+    let over = async { drop(signed_in.await) };
+    let standing_in = tokio::spawn(stand_in(me, Box::new(input), Box::new(|| None), up, over));
     let port = port.await.unwrap();
 
     let master = machine("master");
@@ -715,6 +716,67 @@ async fn a_stand_in_makes_way_without_dropping_its_session() {
     master.session.disconnect().await;
     timeout(Duration::from_secs(3), standing_in).await.expect("still there").unwrap().unwrap();
     assert_eq!(*typed.lock().unwrap(), [A_DOWN, A_UP], "key stuck down");
+}
+
+/// Portal starts after the sign-in, and its window is where that session can
+/// be seen and ended. Nor may it jump on to a third machine during it.
+#[tokio::test(flavor = "multi_thread")]
+async fn portal_takes_over_the_session_of_its_stand_in() {
+    use crate::sign_in::{Me, leave_port, portal_port, stand_in};
+
+    for ended_here in [true, false] {
+        let (master, portal, third) = (machine("master"), machine("child"), machine("third"));
+        let dir = portal._dir.path().to_path_buf();
+        std::fs::write(dir.join("identity.json"), r#"{"id":"abc","name":"child"}"#).unwrap();
+        std::fs::write(dir.join("settings.json"), r#"{"pin":"1234","discoveryEnabled":false}"#).unwrap();
+        portal.session.set_pin("1234");
+        leave_port(&dir, 1).unwrap(); // from before a restart: nothing is there
+
+        let typed = Arc::new(Mutex::new(Vec::new()));
+        let input = typed.clone();
+        let input = Box::new(move || Ok(Injector::new(Box::new(Recorder(input.clone())))));
+        let (up, port) = tokio::sync::oneshot::channel();
+        let (sign_in, signed_in) = tokio::sync::oneshot::channel::<()>();
+        let (me, look) = (Me::read(&dir).unwrap(), dir.clone());
+        let standing_in = tokio::spawn(stand_in(
+            me,
+            input,
+            Box::new(move || portal_port(&look)),
+            |port| up.send(port).unwrap(),
+            async { drop(signed_in.await) },
+        ));
+        master.jump(Carrier::WebSocket, port.await.unwrap(), "1234").await.unwrap();
+        master.press(A_DOWN);
+        eventually("typed the password", 3, || *typed.lock().unwrap() == [A_DOWN]).await;
+
+        sign_in.send(()).unwrap();
+        leave_port(&dir, portal.listener.port).unwrap();
+        eventually("Portal has it", 3, || {
+            *portal.fake.states.lock().unwrap() == [(State::BeingControlled, "master".into())]
+        })
+        .await;
+        assert!(portal.jump(Carrier::WebSocket, third.listener.port, "").await.is_err(), "jumped on");
+
+        let click = Event::Button { button: Button::Left, down: true };
+        master.press(click);
+        eventually("input goes to Portal", 3, || portal.injected() == [click]).await;
+        assert_eq!(*typed.lock().unwrap(), [A_DOWN, A_UP], "typed twice, or left a key stuck");
+        master.session.send_clipboard("there".into()).await.unwrap();
+        portal.session.send_clipboard("back".into()).await.unwrap();
+        eventually("clipboards cross", 3, || {
+            *portal.fake.clipboard.lock().unwrap() == ["there"]
+                && *master.fake.clipboard.lock().unwrap() == ["back"]
+        })
+        .await;
+        // What it could not reach: this would point Portal at its own machine.
+        master.session.invite_files(master.listener.port, master.key()).await.unwrap();
+        portal.invite(&master).await;
+        assert!(portal.fake.paste_target.lock().unwrap().is_none());
+
+        if ended_here { &portal } else { &master }.session.disconnect().await;
+        both_idle(&master, &portal, 3).await;
+        timeout(Duration::from_secs(5), standing_in).await.expect("still there").unwrap().unwrap();
+    }
 }
 
 /// Whatever a session or a failed one starts has to end with it. SOAK=1000

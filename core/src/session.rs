@@ -8,7 +8,7 @@ use std::mem::{Discriminant, discriminant};
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tokio::time::{sleep, timeout};
@@ -38,6 +38,8 @@ const LONGEST_WAIT: Duration = Duration::from_secs(300);
 const TICKET_LIFE: Duration = Duration::from_secs(120);
 /// How long the controlling machine has to let go once asked.
 const RELEASE_GRACE: Duration = Duration::from_secs(2);
+/// The answer to a caller while there is a session already.
+pub(crate) const BUSY: &str = "busy";
 const INJECT_ERROR_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -72,6 +74,11 @@ pub trait Host: Send + Sync + 'static {
     fn on_copied(&self, copied: Copied);
     /// A file whose sender has already passed the PIN check.
     fn on_transfer(&self, transfer: Transfer) -> Pin<Box<dyn Future<Output = ()> + Send>>;
+    /// Resolves once somebody else on this machine should have the session
+    /// `master` started, with a connection to them. Only a stand-in has such.
+    fn successor<'a>(&'a self, _master: &'a str) -> Successor<'a> {
+        Box::pin(std::future::pending())
+    }
 
     // The hardware. Overridden in tests, which must not grab a real keyboard.
     fn grab(&self) -> Result<Capture, Error> {
@@ -81,6 +88,8 @@ pub trait Host: Send + Sync + 'static {
         Injector::native()
     }
 }
+
+pub type Successor<'a> = Pin<Box<dyn Future<Output = (Arc<Conn>, Reader)> + Send + 'a>>;
 
 pub struct Session {
     name: String,
@@ -434,7 +443,7 @@ impl Session {
             Ok(slot) => slot,
             Err(state) => {
                 log::warn!("Refused {}: this machine is already {state}", conn.peer);
-                return refuse("busy").await;
+                return refuse(BUSY).await;
             }
         };
         slot.publish(&conn);
@@ -489,7 +498,7 @@ impl Session {
 
         // Only now: a stranger must not be able to make devices appear.
         let mut injector = match self.host.injector() {
-            Ok(injector) => injector,
+            Ok(injector) => Some(injector),
             Err(e) => {
                 self.host.on_problem(format!("Could not create virtual input devices: {e}"));
                 return refuse("injector unavailable").await;
@@ -506,11 +515,26 @@ impl Session {
         slot.announce(State::BeingControlled, &master);
 
         let mut reported: HashMap<Discriminant<Event>, Instant> = HashMap::new();
+        let successor = OnceLock::<Arc<Conn>>::new();
         let replay = async {
             loop {
-                match reader.next().await {
+                let frame = reader.next().await;
+                if let (Some(successor), Ok(frame)) = (successor.get(), &frame) {
+                    injector = None; // releases what is held
+                    // Not where to send copied files: they'd take it to be on
+                    // this machine, as that is where they hear it from.
+                    let paste = matches!(frame, Frame::Text(text)
+                        if matches!(serde_json::from_str(text), Ok(Control::PasteHere { .. })));
+                    if !paste && let Err(why) = successor.pass_on(frame.clone()).await {
+                        return why;
+                    }
+                    continue;
+                }
+                match frame {
                     Ok(Frame::Binary(frame)) => {
-                        let Some(event) = Event::decode(&frame) else { continue };
+                        let (Some(event), Some(injector)) = (Event::decode(&frame), &mut injector) else {
+                            continue;
+                        };
                         if let Err(e) = injector.apply(event) {
                             // Input arrives by the thousand; say so once in a while.
                             let last = reported.get(&discriminant(&event));
@@ -530,11 +554,29 @@ impl Session {
                 }
             }
         };
+        let hand_over = async {
+            let (to, mut replies) = self.host.successor(&master).await;
+            let _ = successor.set(to);
+            loop {
+                match replies.next().await {
+                    Ok(frame) => {
+                        if let Err(why) = conn.pass_on(frame).await {
+                            return why;
+                        }
+                    }
+                    Err(why) => return why,
+                }
+            }
+        };
         let why = tokio::select! {
             why = replay => why,
+            why = hand_over => why,
             why = self.stay_awake(format!("being controlled by {master}")) => why,
         };
         drop(injector); // releases anything still held, before anything else
+        if let Some(successor) = successor.get() {
+            tokio::join!(successor.close(), conn.close());
+        }
         log_end(&master, &conn, started, &why);
     }
 
@@ -565,7 +607,7 @@ impl Session {
         log::debug!("Connected to {} over {carrier} in {:?}", conn.peer, start.elapsed());
         slot.publish(&conn);
 
-        let greeting = tokio::time::timeout_at(deadline, self.greet(&conn, &mut reader, pin)).await;
+        let greeting = tokio::time::timeout_at(deadline, greet(&self.name, &conn, &mut reader, pin)).await;
         let ready = greeting.unwrap_or(Err(Error::Timeout)).and_then(|child| Ok((child, self.host.grab()?)));
         let (child, capture) = match ready {
             Ok(ready) => ready,
@@ -578,39 +620,6 @@ impl Session {
         slot.announce(State::Controlling, &child);
         tokio::spawn(self.clone().control(slot, conn, reader, capture, child.clone()));
         Ok(child)
-    }
-
-    /// Introduces this machine; returns the other one's name.
-    async fn greet(&self, conn: &Conn, reader: &mut Reader, pin: &str) -> Result<String, Error> {
-        let (mut opening, auth) = match pin {
-            "" => (None, String::new()),
-            pin => secure::open(pin, &conn.binding).map(|(opening, auth)| (Some(opening), auth))?,
-        };
-        let mut expected = None;
-        let hello = Control::Hello { version: PROTOCOL_VERSION, master_name: self.name.clone(), auth };
-        conn.send_control(&hello).await.map_err(Error::Other)?;
-        loop {
-            match next_control(reader).await.map_err(Error::Other)? {
-                Some(Control::PinAnswer { auth }) => {
-                    let proofs = opening.take().and_then(|o| o.finish(&auth)).ok_or(Error::Unproven)?;
-                    let proof = Control::PinProof { auth: proofs.caller };
-                    conn.send_control(&proof).await.map_err(Error::Other)?;
-                    expected = Some(proofs.answerer);
-                }
-                Some(Control::HelloAck { child_name, auth, .. }) => {
-                    if !pin.is_empty() && expected != Some(auth) {
-                        return Err(Error::Unproven);
-                    }
-                    return Ok(child_name);
-                }
-                // It never got to the PIN, so it doesn't know this way of proving it.
-                Some(Control::Error { reason }) if reason == WRONG_PIN && opening.is_some() => {
-                    return Err(Error::Refused(VERSION_MISMATCH.into()));
-                }
-                Some(Control::Error { reason }) => return Err(Error::refused(reason)),
-                _ => {}
-            }
-        }
     }
 
     async fn control(
@@ -655,6 +664,39 @@ impl Session {
         conn.set_reason(why);
         log_end(&child, &conn, started, &conn.end_reason());
         conn.close().await;
+    }
+}
+
+/// Introduces this machine as `name`; returns the other one's name.
+pub(crate) async fn greet(name: &str, conn: &Conn, reader: &mut Reader, pin: &str) -> Result<String, Error> {
+    let (mut opening, auth) = match pin {
+        "" => (None, String::new()),
+        pin => secure::open(pin, &conn.binding).map(|(opening, auth)| (Some(opening), auth))?,
+    };
+    let mut expected = None;
+    let hello = Control::Hello { version: PROTOCOL_VERSION, master_name: name.into(), auth };
+    conn.send_control(&hello).await.map_err(Error::Other)?;
+    loop {
+        match next_control(reader).await.map_err(Error::Other)? {
+            Some(Control::PinAnswer { auth }) => {
+                let proofs = opening.take().and_then(|o| o.finish(&auth)).ok_or(Error::Unproven)?;
+                let proof = Control::PinProof { auth: proofs.caller };
+                conn.send_control(&proof).await.map_err(Error::Other)?;
+                expected = Some(proofs.answerer);
+            }
+            Some(Control::HelloAck { child_name, auth, .. }) => {
+                if !pin.is_empty() && expected != Some(auth) {
+                    return Err(Error::Unproven);
+                }
+                return Ok(child_name);
+            }
+            // It never got to the PIN, so it doesn't know this way of proving it.
+            Some(Control::Error { reason }) if reason == WRONG_PIN && opening.is_some() => {
+                return Err(Error::Refused(VERSION_MISMATCH.into()));
+            }
+            Some(Control::Error { reason }) => return Err(Error::refused(reason)),
+            _ => {}
+        }
     }
 }
 
