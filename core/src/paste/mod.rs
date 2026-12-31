@@ -226,6 +226,9 @@ pub struct Copied {
     pub files: usize,
     /// The first is the folder that everything else is in.
     nodes: Vec<Node>,
+    /// Nodes by the folder they are in and their name in lower case.
+    #[cfg(target_os = "linux")]
+    named: HashMap<(usize, String), usize>,
     list: Target,
 }
 
@@ -250,7 +253,10 @@ impl Copied {
         let from = transfer.peer;
         let mut list = Vec::new();
         transfer.accept().await?.read_to_end(&mut list).await?;
-        Copied::new(from, serde_json::from_slice(&list)?)
+        // There can be enough of it to hold up everything else here.
+        tokio::task::spawn_blocking(move || Copied::new(from, serde_json::from_slice(&list)?))
+            .await
+            .map_err(io::Error::other)?
     }
 
     /// Everything in a list is the other machine's word: names are cleaned,
@@ -268,22 +274,25 @@ impl Copied {
         };
         let mut nodes = vec![top];
         let mut folders = HashMap::from([(String::new(), 0)]); // by the path listed
-        let mut taken: HashMap<(usize, String), usize> = HashMap::new();
+        let mut named = HashMap::new();
+        // How far the numbers that keep names apart have got, for each name.
+        let mut repeats: HashMap<(usize, String), u32> = HashMap::new();
         for (number, listed) in list.entries.into_iter().enumerate() {
             let (above, name) = listed.path.rsplit_once('/').unwrap_or(("", &listed.path));
             let parent = *folders.get(above).ok_or_else(bad)?;
             let clean = safe_name(name).ok_or_else(bad)?;
             // Names can end up the same once cleaned. Keep both.
             let mut name = clean.clone();
-            for i in 1.. {
-                if !taken.contains_key(&(parent, name.to_lowercase())) {
-                    break;
-                }
+            if named.contains_key(&(parent, name.to_lowercase())) {
+                let i = repeats.entry((parent, clean.to_lowercase())).or_default();
                 let split = clean.rfind('.').filter(|&dot| dot > 0).unwrap_or(clean.len());
-                name = format!("{} ({i}){}", &clean[..split], &clean[split..]);
+                while named.contains_key(&(parent, name.to_lowercase())) {
+                    *i += 1;
+                    name = format!("{} ({i}){}", &clean[..split], &clean[split..]);
+                }
             }
             let id = nodes.len();
-            taken.insert((parent, name.to_lowercase()), id);
+            named.insert((parent, name.to_lowercase()), id);
             nodes[parent].children.push(id);
             if listed.size.is_none() && folders.insert(listed.path, id).is_some() {
                 return Err(bad());
@@ -295,7 +304,21 @@ impl Copied {
         let files = nodes.iter().filter(|node| node.size.is_some()).count();
         // Never an address it names: only the one it is talking from.
         let list = Target { host: from.to_string(), port: list.port, key: list.key, ticket: list.ticket };
-        Ok(Copied { from, files, nodes, list })
+        Ok(Copied {
+            from,
+            files,
+            nodes,
+            #[cfg(target_os = "linux")]
+            named,
+            list,
+        })
+    }
+
+    /// What goes by exactly this name in a folder.
+    #[cfg(target_os = "linux")]
+    fn child(&self, folder: usize, name: &str) -> Option<usize> {
+        let id = *self.named.get(&(folder, name.to_lowercase()))?;
+        (self.nodes[id].name == name).then_some(id)
     }
 
     /// Where a node is, from the top.

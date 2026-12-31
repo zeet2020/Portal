@@ -159,10 +159,7 @@ impl Filesystem for Folder {
                 return self.attributes(join(name.parse().ok().filter(|&lot| lot != 0)?, 0));
             }
             let (id, folder) = split(parent);
-            let lot = self.lot(id)?;
-            let nodes = &lot.copied.nodes;
-            let child = nodes.get(folder)?.children.iter().find(|&&child| nodes[child].name == name)?;
-            self.attributes(join(id, *child))
+            self.attributes(join(id, self.lot(id)?.copied.child(folder, name)?))
         };
         match found() {
             Some(attributes) => reply.entry(&TTL, &attributes, Generation(0)),

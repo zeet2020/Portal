@@ -25,6 +25,20 @@ fn a_list_becomes_folders_and_files() {
     assert_eq!((copied.files, copied.list.host.as_str()), (4, "192.168.1.5"));
 }
 
+/// Each file may only cost so much, however many there are beside it.
+#[test]
+fn a_huge_folder_is_no_slower_per_file() {
+    let start = std::time::Instant::now();
+    let copied = arrived(&vec![("a.txt", Some(1)); 20_000]).unwrap();
+    assert_eq!(copied.nodes[20_000].name, "a (19999).txt");
+    #[cfg(target_os = "linux")]
+    {
+        assert!((1..=20_000).all(|id| copied.child(0, &copied.nodes[id].name) == Some(id)));
+        assert_eq!(copied.child(0, "A.txt"), None, "names here differ by case");
+    }
+    assert!(start.elapsed() < Duration::from_secs(10), "took {:?}", start.elapsed());
+}
+
 #[test]
 fn a_list_that_leads_elsewhere_is_refused() {
     for entries in [
